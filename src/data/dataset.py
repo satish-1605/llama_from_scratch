@@ -34,7 +34,7 @@ def load_packed_datasets(
 
     train_dataset.set_format(
         type = "torch",
-        columns = ["input_ids", "columns"]
+        columns = ["input_ids", "labels"]
     )
 
     val_dataset.set_format(
@@ -55,14 +55,21 @@ def create_dataloader(
         dataset, 
         batch_size : int,
         shuffle : bool = False,
-        num_workers : int = 0
+        num_workers : int = 0,
+        drop_last : bool = True
 ):
     """
-    Create a PyTorch DataLoader returning input_ids and labels.
+    Create a DataLoader returning input_ids and labels.
 
-    Returns batches as a tuple:
-        input_ids: [B, T]
-        labels:    [B, T]
+    Args:
+        dataset: Packed language-model dataset.
+        batch_size: Number of sequences per batch.
+        shuffle: Whether to shuffle dataset examples.
+        num_workers: Number of DataLoader worker processes.
+        drop_last: Whether to drop an incomplete final batch.
+
+    Returns:
+        DataLoader yielding (input_ids, labels).
     """
 
     if batch_size < 1:
@@ -89,7 +96,7 @@ def create_dataloader(
         shuffle= shuffle,
         num_workers=num_workers,
         pin_memory=True,
-        drop_last=True,
+        drop_last=drop_last,
         collate_fn=collate_fn
     )
 

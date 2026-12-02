@@ -14,7 +14,8 @@ Features:
     - Max optimizer step-based training
     - Training metrics and logging
 """
-
+from dataclasses import asdict, is_dataclass
+from pathlib import Path
 from typing import Iterable, List, Tuple, Union
 
 import torch
@@ -28,7 +29,8 @@ from loguru import logger
 
 from configs.train_config import TrainConfig
 from src.models.loss import CausalLMLoss
-
+from src.training.checkpoint import save_checkpoint, load_checkpoint
+from src.training.validation import evaluate_model
 
 BatchType = Union[Tuple[Tensor, Tensor], List[Tensor]]
 
@@ -43,7 +45,9 @@ class Trainer:
         train_loader: Iterable,
         config: TrainConfig,
         scheduler: LRScheduler = None,
+        val_loader : Iterable = None,
         device: Union[str, torch.device] = "cpu",
+        checkpoint_dir : str = "artifacts/checkpoints"
     ) -> None:
         """
         Initialize the single-GPU trainer.
@@ -112,16 +116,20 @@ class Trainer:
 
         self.model = model
         self.optimizer = optimizer
-        self.train_loader = train_loader
         self.scheduler = scheduler
-        self.config = config
 
+        self.config = config
         self.device = torch.device(device)
 
+        self.train_loader = train_loader
+        self.val_loader = val_loader        
+
         self.criterion = CausalLMLoss()
-
         self.global_step = 0
+        self.best_val_loss = float("inf")
 
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
         self.model.to(self.device)
 
         logger.info(
@@ -220,6 +228,62 @@ class Trainer:
 
         return batch, data_iterator
 
+    def _save_checkpoint(self, filename:str)->None:
+        """Save model, optimizer, scheduler and configuration state."""
+
+        model_config = getattr(self.model, "config", None)
+        saved_config = {
+            "train_config": asdict(self.config),
+            "model_config": (asdict(model_config) if model_config is not None
+                             and is_dataclass(model_config) else None)
+            }
+        save_checkpoint(
+            path= str(self.checkpoint_dir / filename),
+            model = self.model,
+            optimizer= self.optimizer,
+            scheduler= self.scheduler,
+            global_step= self.global_step,
+            best_val_loss= self.best_val_loss,
+            config = saved_config
+        )
+
+    def resume_from_checkpoint(self, path:str):
+        """Restore model, optimizer, scheduler and training progress."""
+
+        metadata = load_checkpoint(
+            path= path,
+            model = self.model,
+            optimizer= self.optimizer,
+            scheduler= self.scheduler,
+            device= str(self.device),
+            restore_rng= True
+        )
+
+        self.global_step = int(metadata['global_step'])
+        self.best_val_loss = float(metadata['best_val_loss'])
+
+        if self.global_step > self.config.max_steps:
+            raise ValueError("Checkpoint global_step exceeds configured max_steps.")
+
+        logger.success(
+            "Training resumed | Global Step={} | Best Val Loss={:.6f}",
+            self.global_step,
+            self.best_val_loss,
+        )
+
+    def evaluate(self):
+        """Run validation for the configured number of batches."""
+        if self.val_loader is None:
+            raise RuntimeError("Validation Dataloader is not configured")
+
+        return evaluate_model(
+            model=self.model,
+            val_loader=self.val_loader,
+            criterion= self.criterion,
+            device = self.device,
+            max_batches= self.config.eval_steps,
+        )
+
     def train(self) -> List[float]:
         """
         Execute training for config.max_steps optimizer updates.
@@ -230,25 +294,30 @@ class Trainer:
         Returns:
             List of training losses, one per optimizer update.
         """
-
+        if self.global_step >= self.config.max_steps:
+            logger.warning(
+                "Training target already reached | Global Step={}",
+                self.global_step,
+            )
+            return []
+        
         self.model.train()
-
         data_iterator = iter(self.train_loader)
-
         self.optimizer.zero_grad(set_to_none=True)
 
         step_losses = []
-
+        last_eval_step = None
         accumulation_steps = (
             self.config.gradient_accumulation_step
         )
 
         logger.info(
-            "Training started | "
-            f"Max Steps={self.config.max_steps}"
+            "Training started | Current Step={} | Target Steps={}",
+            self.global_step,
+            self.config.max_steps,
         )
 
-        for step in range(self.config.max_steps):
+        while self.global_step < self.config.max_steps:
 
             accumulated_loss = 0.0
             accumulated_tokens = 0
@@ -285,20 +354,14 @@ class Trainer:
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(
-                        f"Non-finite loss detected at step {step + 1}."
+                        f"Non-finite loss detected at step {self.global_step + 1}."
                     )
 
                 # Gradient accumulation.
-                scaled_loss = loss / accumulation_steps
-
-                scaled_loss.backward()
-
+                (loss / accumulation_steps).backward()
                 valid_tokens = labels.ne(-100).sum().item()
 
-                accumulated_loss += (
-                    loss.detach().item() * valid_tokens
-                )
-
+                accumulated_loss += loss.detach().item() * valid_tokens
                 accumulated_tokens += valid_tokens
 
             if accumulated_tokens == 0:
@@ -313,9 +376,7 @@ class Trainer:
             )
 
             if not torch.isfinite(grad_norm):
-                raise RuntimeError(
-                    f"Non-finite gradient norm at step {step + 1}."
-                )
+                raise RuntimeError("Non-finite gradient norm detected.")
 
             # Update model parameters.
             self.optimizer.step()
@@ -335,11 +396,61 @@ class Trainer:
             current_lr = self.optimizer.param_groups[0]["lr"]
 
             logger.info(
-                f"Step [{self.global_step}/{self.config.max_steps}] | "
-                f"Loss={average_loss:.4f} | "
-                f"Grad Norm={grad_norm.item():.4f} | "
-                f"LR={current_lr:.8e}"
+                "Step [{}/{}] | Loss={:.4f} | Grad Norm={:.4f} | LR={:.8e}",
+                self.global_step,
+                self.config.max_steps,
+                average_loss,
+                grad_norm.item(),
+                current_lr,
             )
+
+            # Periodic validation and best-checkpoint tracking.
+            if (
+                self.val_loader is not None
+                and self.config.eval_interval > 0
+                and self.global_step % self.config.eval_interval == 0
+            ):
+                metrics = self.evaluate()
+                val_loss = metrics['val_loss']
+
+                if val_loss < self.best_val_loss:
+                    self.best_val_loss = val_loss
+                    self._save_checkpoint("best.pt")
+
+                    logger.success(
+                        "New best checkpoint | Step={} | Val Loss={:.6f}",
+                        self.global_step,
+                        val_loss,
+                    )
+                last_eval_step = self.global_step
+                self.model.train()
+
+            # Periodic latest checkpoint.
+            if (
+                self.config.save_interval > 0
+                and self.global_step % self.config.save_interval ==0
+            ):
+                self._save_checkpoint("latest.pt")
+
+        # final validation
+        if (self.val_loader is not None
+            and last_eval_step != self.global_step):
+            metrics = self.evaluate()
+            val_loss= metrics['val_loss']
+
+            if val_loss < self.best_val_loss:
+                self.best_val_loss = val_loss
+                self._save_checkpoint("best.pt")
+
+                logger.success(
+                    "New best checkpoint | Step={} | Val Loss={:.6f}",
+                    self.global_step,
+                    val_loss,
+                )
+
+                self.model.train()
+        # save the final training state       
+        self._save_checkpoint("latest.pt")
 
         logger.success(
             "Training completed | "
