@@ -81,7 +81,7 @@ def evaluate_model(
                         "Logits and labels dimensions do not match."
                     )
 
-                valid_tokens = logits.ne(-100).sum().item()
+                valid_tokens = labels.ne(-100).sum().item()
 
                 if valid_tokens == 0:
                     continue
