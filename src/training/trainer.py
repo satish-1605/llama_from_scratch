@@ -203,11 +203,14 @@ class Trainer:
 
         return input_ids, labels
 
+    
     def _save_checkpoint(self, filename: str) -> None:
         """Save checkpoint on global rank zero only."""
 
         if not self.is_main_process:
             return
+
+        checkpoint_path = self.checkpoint_dir / filename
 
         model_config = getattr(
             self.model_without_ddp,
@@ -226,8 +229,8 @@ class Trainer:
         }
 
         save_checkpoint(
-            path=str(self.checkpoint_dir / filename),
-            model=self.model_without_ddp,
+            path=str(checkpoint_path),
+            model=self.model,
             optimizer=self.optimizer,
             scheduler=self.scheduler,
             global_step=self.global_step,
@@ -256,11 +259,14 @@ class Trainer:
             optimizer=self.optimizer,
             scheduler=self.scheduler,
             device=str(self.device),
-            restore_rng=True,
+            restore_rng=False,
         )
 
         self.global_step = int(metadata["global_step"])
         self.best_val_loss = float(metadata["best_val_loss"])
+
+        if self.is_distributed:
+            dist.barrier()
 
         if self.global_step > self.config.max_steps:
             raise ValueError(

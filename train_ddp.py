@@ -81,19 +81,6 @@ def main()-> None:
 
     train_config = TrainConfig()
 
-    #-------- needs to remove post regression testing on single gpu------
-    train_config.batch_size = 4
-    train_config.gradient_accumulation_step = 2
-
-    train_config.max_steps = 3
-    train_config.warmup_steps = 1
-
-    train_config.eval_interval = 0
-    train_config.eval_steps = 1
-
-    train_config.save_interval = 0
-    #---------------------------------------------------------
-
     # Select backend automatically.
     backend = (
         "nccl"

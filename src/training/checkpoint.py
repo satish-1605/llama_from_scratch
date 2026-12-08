@@ -4,8 +4,10 @@ from typing import Any, Dict, Optional
 import numpy as np
 import torch
 from loguru import logger
+import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
-def capture_rng_state()->Dict[str, any]:
+def capture_rng_state():
     """Capture Python, NumPy, CPU and CUDA RNG states."""
     rng_state = {
         "python": random.getstate(),
@@ -34,6 +36,13 @@ def restore_rng_state(rng_state : Dict[str, Any])-> None:
 
     logger.info("Random number genrator restored")
 
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Return the underlying model if wrapped with DDP."""
+    if isinstance(model, DDP):
+        return model.module
+
+    return model
+
 def save_checkpoint(
         path :str,
         model : torch.nn.Module,
@@ -61,7 +70,7 @@ def save_checkpoint(
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
 
     checkpoint = {
-        "model_state_dict": model.state_dict(),
+        "model_state_dict": unwrap_model(model).state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scheduler_state_dict": (
             scheduler.state_dict() if scheduler is not None else None
@@ -131,7 +140,7 @@ def load_checkpoint(
     if missing_keys:
         raise KeyError(f"Checkpoint is missing required keys: {missing_keys}")
 
-    model.load_state_dict(checkpoint['model_state_dict'])
+    unwrap_model(model).load_state_dict(checkpoint['model_state_dict'])
 
     if optimizer is not None:
         optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
