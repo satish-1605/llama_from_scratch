@@ -1,29 +1,30 @@
 
 """
-Single-GPU training loop for decoder-only language models.
+Training loop for decoder-only language models.
 
-The trainer consumes pre-packed input_ids and labels directly.
-No additional next-token shifting is performed.
-
-Features:
-    - AdamW optimizer integration
-    - Warmup + cosine scheduler integration
-    - Causal language modeling loss
-    - Gradient accumulation
-    - Gradient clipping
-    - Max optimizer step-based training
-    - Training metrics and logging
+Supports:
+    - Single-process training.
+    - Single-GPU training.
+    - Multi-GPU Distributed Data Parallel training.
+    - Gradient accumulation with DDP no_sync().
+    - DistributedSampler epoch management.
+    - Rank-zero validation, logging and checkpointing.
 """
+
+from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from typing import Iterable, List, Tuple, Union
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from torch import Tensor
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data.distributed import DistributedSampler
 
 from loguru import logger
 
@@ -31,12 +32,14 @@ from configs.train_config import TrainConfig
 from src.models.loss import CausalLMLoss
 from src.training.checkpoint import save_checkpoint, load_checkpoint
 from src.training.validation import evaluate_model
+from src.training.distributed import DistributedContext
+
 
 BatchType = Union[Tuple[Tensor, Tensor], List[Tensor]]
 
 
 class Trainer:
-    """Trainer for single-GPU decoder-only language model training."""
+    """Trainer supporting single-process and DDP execution."""
 
     def __init__(
         self,
@@ -45,21 +48,11 @@ class Trainer:
         train_loader: Iterable,
         config: TrainConfig,
         scheduler: LRScheduler = None,
-        val_loader : Iterable = None,
+        val_loader: Iterable = None,
         device: Union[str, torch.device] = "cpu",
-        checkpoint_dir : str = "artifacts/checkpoints"
+        checkpoint_dir: str = "artifacts/checkpoints",
+        distributed_context: DistributedContext = None,
     ) -> None:
-        """
-        Initialize the single-GPU trainer.
-
-        Args:
-            model: Decoder-only language model.
-            optimizer: PyTorch optimizer.
-            train_loader: DataLoader returning (input_ids, labels).
-            config: Training configuration.
-            scheduler: Optional learning rate scheduler.
-            device: CPU or CUDA device.
-        """
 
         if not isinstance(model, nn.Module):
             raise TypeError("model must be an nn.Module.")
@@ -70,49 +63,29 @@ class Trainer:
         if not isinstance(config, TrainConfig):
             raise TypeError("config must be a TrainConfig instance.")
 
-        if scheduler is not None and not isinstance(
-            scheduler, LRScheduler
-        ):
+        if scheduler is not None and not isinstance(scheduler, LRScheduler):
             raise TypeError("scheduler must be a PyTorch LRScheduler.")
 
         if not isinstance(device, (str, torch.device)):
             raise TypeError("device must be a string or torch.device.")
 
-        if (
-            isinstance(config.max_steps, bool)
-            or not isinstance(config.max_steps, int)
+        if distributed_context is not None and not isinstance(
+            distributed_context, DistributedContext
         ):
-            raise TypeError("max_steps must be an integer.")
+            raise TypeError(
+                "distributed_context must be a DistributedContext."
+            )
 
         if config.max_steps < 1:
             raise ValueError("max_steps must be greater than zero.")
-
-        if (
-            isinstance(config.gradient_accumulation_step, bool)
-            or not isinstance(config.gradient_accumulation_step, int)
-        ):
-            raise TypeError(
-                "gradient_accumulation_step must be an integer."
-            )
 
         if config.gradient_accumulation_step < 1:
             raise ValueError(
                 "gradient_accumulation_step must be greater than zero."
             )
 
-        if (
-            isinstance(config.max_grad_norm, bool)
-            or not isinstance(config.max_grad_norm, (int, float))
-        ):
-            raise TypeError("max_grad_norm must be numeric.")
-
-        if (
-            not torch.isfinite(torch.tensor(float(config.max_grad_norm)))
-            or config.max_grad_norm <= 0
-        ):
-            raise ValueError(
-                "max_grad_norm must be finite and greater than zero."
-            )
+        if config.max_grad_norm <= 0:
+            raise ValueError("max_grad_norm must be positive.")
 
         self.model = model
         self.optimizer = optimizer
@@ -122,39 +95,66 @@ class Trainer:
         self.device = torch.device(device)
 
         self.train_loader = train_loader
-        self.val_loader = val_loader        
+        self.val_loader = val_loader
+
+        self.distributed_context = distributed_context
+
+        self.rank = (
+            distributed_context.rank
+            if distributed_context is not None else 0
+        )
+
+        self.world_size = (
+            distributed_context.world_size
+            if distributed_context is not None else 1
+        )
+
+        self.is_distributed = (
+            self.world_size > 1
+            and isinstance(self.model, DDP)
+        )
+
+        self.is_main_process = self.rank == 0
 
         self.criterion = CausalLMLoss()
+
         self.global_step = 0
         self.best_val_loss = float("inf")
 
         self.checkpoint_dir = Path(checkpoint_dir)
-        self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        self.model.to(self.device)
+
+        if self.is_main_process:
+            self.checkpoint_dir.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        # Model is already moved to its device before DDP wrapping.
+        # Avoid moving a DDP model again here.
 
         logger.info(
-            "Trainer initialized | "
-            f"Device={self.device} | "
-            f"Max Steps={config.max_steps} | "
-            f"Accumulation Steps={config.gradient_accumulation_step}"
+            "Trainer initialized | Rank={} | World Size={} | "
+            "Device={} | DDP={}",
+            self.rank,
+            self.world_size,
+            self.device,
+            self.is_distributed,
         )
+
+    @property
+    def model_without_ddp(self) -> nn.Module:
+        """Return the underlying model without the DDP wrapper."""
+
+        if isinstance(self.model, DDP):
+            return self.model.module
+
+        return self.model
 
     def _prepare_batch(
         self,
         batch: BatchType,
     ) -> Tuple[Tensor, Tensor]:
-        """
-        Move pre-packed input_ids and labels to the training device.
-
-        No sequence shifting is performed.
-
-        Args:
-            batch: Tuple containing input_ids and labels.
-
-        Returns:
-            input_ids: [B, T]
-            labels: [B, T]
-        """
+        """Move input_ids and labels to the training device."""
 
         if not isinstance(batch, (tuple, list)) or len(batch) != 2:
             raise TypeError(
@@ -192,196 +192,294 @@ class Trainer:
         input_ids = input_ids.to(
             device=self.device,
             dtype=torch.long,
+            non_blocking=True,
         )
 
         labels = labels.to(
             device=self.device,
             dtype=torch.long,
+            non_blocking=True,
         )
 
         return input_ids, labels
 
-    def _get_next_batch(self, data_iterator):
-        """
-        Get the next batch and restart the DataLoader when exhausted.
+    def _save_checkpoint(self, filename: str) -> None:
+        """Save checkpoint on global rank zero only."""
 
-        Args:
-            data_iterator: Current DataLoader iterator.
+        if not self.is_main_process:
+            return
 
-        Returns:
-            Next batch and updated iterator.
-        """
-
-        try:
-            batch = next(data_iterator)
-
-        except StopIteration:
-            data_iterator = iter(self.train_loader)
-
-            try:
-                batch = next(data_iterator)
-
-            except StopIteration as exc:
-                raise RuntimeError(
-                    "Training DataLoader is empty."
-                ) from exc
-
-        return batch, data_iterator
-
-    def _save_checkpoint(self, filename:str)->None:
-        """Save model, optimizer, scheduler and configuration state."""
-
-        model_config = getattr(self.model, "config", None)
-        saved_config = {
-            "train_config": asdict(self.config),
-            "model_config": (asdict(model_config) if model_config is not None
-                             and is_dataclass(model_config) else None)
-            }
-        save_checkpoint(
-            path= str(self.checkpoint_dir / filename),
-            model = self.model,
-            optimizer= self.optimizer,
-            scheduler= self.scheduler,
-            global_step= self.global_step,
-            best_val_loss= self.best_val_loss,
-            config = saved_config
+        model_config = getattr(
+            self.model_without_ddp,
+            "config",
+            None,
         )
 
-    def resume_from_checkpoint(self, path:str):
+        saved_config = {
+            "train_config": asdict(self.config),
+            "model_config": (
+                asdict(model_config)
+                if model_config is not None
+                and is_dataclass(model_config)
+                else None
+            ),
+        }
+
+        save_checkpoint(
+            path=str(self.checkpoint_dir / filename),
+            model=self.model_without_ddp,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            global_step=self.global_step,
+            best_val_loss=self.best_val_loss,
+            config=saved_config,
+        )
+
+        logger.info(
+            "Checkpoint saved | Rank={} | File={}",
+            self.rank,
+            filename,
+        )
+
+    def _synchronize_processes(self) -> None:
+        """Wait until all distributed processes reach this point."""
+
+        if self.is_distributed:
+            dist.barrier()
+
+    def resume_from_checkpoint(self, path: str) -> None:
         """Restore model, optimizer, scheduler and training progress."""
 
         metadata = load_checkpoint(
-            path= path,
-            model = self.model,
-            optimizer= self.optimizer,
-            scheduler= self.scheduler,
-            device= str(self.device),
-            restore_rng= True
+            path=path,
+            model=self.model_without_ddp,
+            optimizer=self.optimizer,
+            scheduler=self.scheduler,
+            device=str(self.device),
+            restore_rng=True,
         )
 
-        self.global_step = int(metadata['global_step'])
-        self.best_val_loss = float(metadata['best_val_loss'])
+        self.global_step = int(metadata["global_step"])
+        self.best_val_loss = float(metadata["best_val_loss"])
 
         if self.global_step > self.config.max_steps:
-            raise ValueError("Checkpoint global_step exceeds configured max_steps.")
+            raise ValueError(
+                "Checkpoint global_step exceeds configured max_steps."
+            )
 
-        logger.success(
-            "Training resumed | Global Step={} | Best Val Loss={:.6f}",
-            self.global_step,
-            self.best_val_loss,
-        )
+        if self.is_main_process:
+            logger.success(
+                "Training resumed | Step={} | Best Val Loss={:.6f}",
+                self.global_step,
+                self.best_val_loss,
+            )
+
+        self._synchronize_processes()
 
     def evaluate(self):
-        """Run validation for the configured number of batches."""
-        if self.val_loader is None:
-            raise RuntimeError("Validation Dataloader is not configured")
+        """
+        Evaluate on rank zero and distribute metrics to all ranks.
 
-        return evaluate_model(
-            model=self.model,
-            val_loader=self.val_loader,
-            criterion= self.criterion,
-            device = self.device,
-            max_batches= self.config.eval_steps,
+        Other ranks wait for the validation result.
+        """
+
+        if self.val_loader is None:
+            raise RuntimeError(
+                "Validation DataLoader is not configured."
+            )
+
+        if not self.is_distributed:
+            return evaluate_model(
+                model=self.model_without_ddp,
+                val_loader=self.val_loader,
+                criterion=self.criterion,
+                device=self.device,
+                max_batches=self.config.eval_steps,
+            )
+
+        payload = [None]
+
+        if self.is_main_process:
+            try:
+                metrics = evaluate_model(
+                    model=self.model_without_ddp,
+                    val_loader=self.val_loader,
+                    criterion=self.criterion,
+                    device=self.device,
+                    max_batches=self.config.eval_steps,
+                )
+
+                payload[0] = {
+                    "status": "success",
+                    "metrics": metrics,
+                }
+
+            except Exception as exc:
+                payload[0] = {
+                    "status": "error",
+                    "message": repr(exc),
+                }
+
+        dist.broadcast_object_list(
+            payload,
+            src=0,
+            device=self.device,
         )
+
+        result = payload[0]
+
+        if result["status"] == "error":
+            raise RuntimeError(
+                f"Rank-zero validation failed: {result['message']}"
+            )
+
+        return result["metrics"]
+
+    def _get_sampler(self):
+        """Return DistributedSampler when configured."""
+
+        sampler = getattr(self.train_loader, "sampler", None)
+
+        if isinstance(sampler, DistributedSampler):
+            return sampler
+
+        return None
 
     def train(self) -> List[float]:
         """
-        Execute training for config.max_steps optimizer updates.
+        Execute training for max_steps optimizer updates.
 
-        Each optimizer update accumulates gradients over the configured
-        number of micro-batches.
-
-        Returns:
-            List of training losses, one per optimizer update.
+        DDP synchronizes gradients automatically on the final
+        micro-batch of each gradient accumulation cycle.
         """
+
         if self.global_step >= self.config.max_steps:
-            logger.warning(
-                "Training target already reached | Global Step={}",
-                self.global_step,
-            )
+            if self.is_main_process:
+                logger.warning(
+                    "Training target already reached | Step={}",
+                    self.global_step,
+                )
             return []
-        
+
         self.model.train()
+
+        sampler = self._get_sampler()
+        epoch = 0
+
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+
         data_iterator = iter(self.train_loader)
+
         self.optimizer.zero_grad(set_to_none=True)
 
         step_losses = []
         last_eval_step = None
+
         accumulation_steps = (
             self.config.gradient_accumulation_step
         )
 
-        logger.info(
-            "Training started | Current Step={} | Target Steps={}",
-            self.global_step,
-            self.config.max_steps,
-        )
+        if self.is_main_process:
+            logger.info(
+                "Training started | Step={} | Target={} | World Size={}",
+                self.global_step,
+                self.config.max_steps,
+                self.world_size,
+            )
 
         while self.global_step < self.config.max_steps:
 
             accumulated_loss = 0.0
             accumulated_tokens = 0
 
-            for _ in range(accumulation_steps):
+            for micro_step in range(accumulation_steps):
 
-                batch, data_iterator = self._get_next_batch(
-                    data_iterator
-                )
+                try:
+                    batch = next(data_iterator)
+
+                except StopIteration:
+                    epoch += 1
+
+                    if sampler is not None:
+                        sampler.set_epoch(epoch)
+
+                    data_iterator = iter(self.train_loader)
+
+                    try:
+                        batch = next(data_iterator)
+
+                    except StopIteration as exc:
+                        raise RuntimeError(
+                            "Training DataLoader is empty."
+                        ) from exc
 
                 input_ids, labels = self._prepare_batch(batch)
 
-                # Forward pass.
-                logits = self.model(input_ids)
+                # Synchronize only on the final micro-batch.
+                should_sync = (
+                    micro_step == accumulation_steps - 1
+                )
 
-                if not isinstance(logits, Tensor):
-                    raise TypeError(
-                        "Model must return logits as a Tensor."
-                    )
+                if isinstance(self.model, DDP) and not should_sync:
+                    sync_context = self.model.no_sync()
+                else:
+                    sync_context = nullcontext()
 
-                if logits.ndim != 3:
-                    raise ValueError(
-                        "Logits must have shape [B, T, V]."
-                    )
+                with sync_context:
 
-                if logits.shape[:2] != labels.shape:
-                    raise ValueError(
-                        "Logits and labels dimensions do not match."
-                    )
+                    logits = self.model(input_ids)
 
-                # Causal LM loss.
-                # Labels are already shifted in packed dataset.
-                loss = self.criterion(logits, labels)
+                    if not isinstance(logits, Tensor):
+                        raise TypeError(
+                            "Model must return logits as a Tensor."
+                        )
 
-                if not torch.isfinite(loss):
-                    raise RuntimeError(
-                        f"Non-finite loss detected at step {self.global_step + 1}."
-                    )
+                    if logits.ndim != 3:
+                        raise ValueError(
+                            "Logits must have shape [B, T, V]."
+                        )
 
-                # Gradient accumulation.
-                (loss / accumulation_steps).backward()
+                    if logits.shape[:2] != labels.shape:
+                        raise ValueError(
+                            "Logits and labels dimensions do not match."
+                        )
+
+                    loss = self.criterion(logits, labels)
+
+                    if not torch.isfinite(loss):
+                        raise RuntimeError(
+                            f"Non-finite loss at step "
+                            f"{self.global_step + 1}."
+                        )
+
+                    (loss / accumulation_steps).backward()
+
                 valid_tokens = labels.ne(-100).sum().item()
 
-                accumulated_loss += loss.detach().item() * valid_tokens
+                accumulated_loss += (
+                    loss.detach().item() * valid_tokens
+                )
+
                 accumulated_tokens += valid_tokens
 
             if accumulated_tokens == 0:
                 raise RuntimeError(
-                    "No valid target tokens found in accumulated batches."
+                    "No valid target tokens found."
                 )
 
-            # Gradient clipping after all micro-batches.
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(),
                 max_norm=self.config.max_grad_norm,
             )
 
             if not torch.isfinite(grad_norm):
-                raise RuntimeError("Non-finite gradient norm detected.")
+                raise RuntimeError(
+                    "Non-finite gradient norm detected."
+                )
 
-            # Update model parameters.
             self.optimizer.step()
 
-            # Scheduler advances once per optimizer update.
             if self.scheduler is not None:
                 self.scheduler.step()
 
@@ -389,73 +487,94 @@ class Trainer:
 
             self.global_step += 1
 
-            average_loss = accumulated_loss / accumulated_tokens
+            average_loss = (
+                accumulated_loss / accumulated_tokens
+            )
 
             step_losses.append(average_loss)
 
             current_lr = self.optimizer.param_groups[0]["lr"]
 
-            logger.info(
-                "Step [{}/{}] | Loss={:.4f} | Grad Norm={:.4f} | LR={:.8e}",
-                self.global_step,
-                self.config.max_steps,
-                average_loss,
-                grad_norm.item(),
-                current_lr,
-            )
+            if self.is_main_process:
+                logger.info(
+                    "Step [{}/{}] | Loss={:.4f} | "
+                    "Grad Norm={:.4f} | LR={:.8e}",
+                    self.global_step,
+                    self.config.max_steps,
+                    average_loss,
+                    grad_norm.item(),
+                    current_lr,
+                )
 
-            # Periodic validation and best-checkpoint tracking.
+            # Validation
             if (
                 self.val_loader is not None
                 and self.config.eval_interval > 0
                 and self.global_step % self.config.eval_interval == 0
             ):
                 metrics = self.evaluate()
-                val_loss = metrics['val_loss']
+                val_loss = metrics["val_loss"]
 
                 if val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
+
                     self._save_checkpoint("best.pt")
 
-                    logger.success(
-                        "New best checkpoint | Step={} | Val Loss={:.6f}",
-                        self.global_step,
-                        val_loss,
-                    )
+                    if self.is_main_process:
+                        logger.success(
+                            "New best checkpoint | Step={} | "
+                            "Val Loss={:.6f}",
+                            self.global_step,
+                            val_loss,
+                        )
+
                 last_eval_step = self.global_step
+
                 self.model.train()
 
-            # Periodic latest checkpoint.
+                self._synchronize_processes()
+
+            # Periodic latest checkpoint
             if (
                 self.config.save_interval > 0
-                and self.global_step % self.config.save_interval ==0
+                and self.global_step % self.config.save_interval == 0
             ):
                 self._save_checkpoint("latest.pt")
+                self._synchronize_processes()
 
-        # final validation
-        if (self.val_loader is not None
-            and last_eval_step != self.global_step):
+        # Final validation
+        if (
+            self.val_loader is not None
+            and last_eval_step != self.global_step
+        ):
             metrics = self.evaluate()
-            val_loss= metrics['val_loss']
+            val_loss = metrics["val_loss"]
 
             if val_loss < self.best_val_loss:
                 self.best_val_loss = val_loss
                 self._save_checkpoint("best.pt")
 
-                logger.success(
-                    "New best checkpoint | Step={} | Val Loss={:.6f}",
-                    self.global_step,
-                    val_loss,
-                )
+                if self.is_main_process:
+                    logger.success(
+                        "New best checkpoint | Step={} | Val Loss={:.6f}",
+                        self.global_step,
+                        val_loss,
+                    )
 
-                self.model.train()
-        # save the final training state       
+            self.model.train()
+
+            self._synchronize_processes()
+
+        # Final checkpoint
         self._save_checkpoint("latest.pt")
+        self._synchronize_processes()
 
-        logger.success(
-            "Training completed | "
-            f"Optimizer Steps={self.global_step} | "
-            f"Final Loss={step_losses[-1]:.4f}"
-        )
+        if self.is_main_process:
+            logger.success(
+                "Training completed | Optimizer Steps={} | "
+                "Final Loss={:.4f}",
+                self.global_step,
+                step_losses[-1],
+            )
 
         return step_losses

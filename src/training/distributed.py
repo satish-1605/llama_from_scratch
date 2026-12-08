@@ -1,296 +1,275 @@
-
-"""
-Distributed training utilities.
-
-This module provides process-group initialization, rank information,
-device selection, and process-group cleanup for PyTorch DDP training.
-
-It supports:
-    1. Normal single-process execution.
-    2. Single-GPU execution through torchrun.
-    3. Multi-GPU Distributed Data Parallel execution.
-    4. CPU-based distributed testing with the Gloo backend.
-"""
-
 import os
 from dataclasses import dataclass
 from typing import Optional
 
 import torch
 import torch.distributed as dist
-from loguru import logger
 
+from loguru import logger
 from configs.ddp_config import DDPConfig
 
+import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 @dataclass(frozen=True)
 class DistributedContext:
     """
-    Store distributed process information and execution device.
+    Store distributed process information.
 
     Attributes:
         rank: Global process rank.
-        local_rank: Process rank within the current node.
-        world_size: Total number of distributed processes.
-        device: Device assigned to the current process.
-        backend: Distributed communication backend, if initialized.
-        is_distributed: Whether multiple processes participate.
-        process_group_initialized: Whether a process group is initialized.
+        local_rank: Local process rank.
+        world_size: Total number of processes.
+        device: Device assigned to current process.
+        backend: Distributed communication backend.
+        is_distributed: Whether multiple processes are running.
     """
 
     rank: int
-    local_rank: int
-    world_size: int
-    device: torch.device
-    backend: Optional[str]
-    is_distributed: bool
-    process_group_initialized: bool
+    local_rank : int
+    world_size : int
+    backend : Optional[str]
+    device : torch.device
+    is_distributed : bool
 
     @property
-    def is_main_process(self) -> bool:
-        """Return True only for global rank zero."""
+    def is_main_process(self)->bool:
+        """check whether current process is ranked zero"""
         return self.rank == 0
 
-
-def initialize_distributed(
-    config: DDPConfig,
-) -> DistributedContext:
+def initialize_distributed(config: DDPConfig)->DistributedContext:
     """
-    Initialize the distributed process group when launched by torchrun.
+    Initialize distributed execution.
 
-    If torchrun environment variables are absent, the function falls
-    back to normal single-process execution.
-
-    Args:
-        config: Distributed execution configuration.
-
-    Returns:
-        DistributedContext containing rank, device and process-group data.
-
-    Raises:
-        TypeError: If config is not a DDPConfig instance.
-        ValueError: If distributed environment variables are invalid.
-        RuntimeError: If the requested backend is unavailable or
-                      the distributed process group cannot be initialized.
+    Supports:
+        - Normal single-process execution.
+        - CPU distributed execution using Gloo.
+        - GPU distributed execution using NCCL.
     """
 
     if not isinstance(config, DDPConfig):
-        raise TypeError("config must be an instance of DDPConfig.")
+        raise TypeError("config must be a DDPConfig instance")
 
-    if not config.backend:
-        raise ValueError("Distributed backend cannot be empty.")
+    #check whether torch run launched the processes
+    required_variables = (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE"
+    )
 
-    if not config.init_method:
-        raise ValueError("Distributed init_method cannot be empty.")
-
-    # Check whether a process group already exists.
-    if dist.is_initialized():
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-
+    if not any(var in os.environ for var in required_variables):
+        #Normal single GPU process
         if torch.cuda.is_available():
-            if local_rank >= torch.cuda.device_count():
-                raise ValueError(
-                    f"LOCAL_RANK={local_rank} exceeds available GPU count."
-                )
-
-            torch.cuda.set_device(local_rank)
-            device = torch.device("cuda", local_rank)
-        else:
-            device = torch.device("cpu")
-
-        backend = str(dist.get_backend())
-
-        logger.info(
-            "Existing process group detected | Rank={} | "
-            "Local Rank={} | World Size={} | Backend={}",
-            rank,
-            local_rank,
-            world_size,
-            backend,
-        )
-
-        return DistributedContext(
-            rank=rank,
-            local_rank=local_rank,
-            world_size=world_size,
-            device=device,
-            backend=backend,
-            is_distributed=world_size > 1,
-            process_group_initialized=True,
-        )
-
-    # Read torchrun environment variables.
-    env_variables = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
-    present_variables = [
-        variable
-        for variable in env_variables
-        if variable in os.environ
-    ]
-
-    # No torchrun environment: normal single-process execution.
-    if not present_variables:
-        if torch.cuda.is_available():
-            torch.cuda.set_device(0)
             device = torch.device("cuda", 0)
+            torch.cuda.set_device(device)
         else:
             device = torch.device("cpu")
 
-        logger.info(
-            "Single-process execution | Device={}",
-            device,
-        )
+        logger.info("SIngle GPU execution process | Device = {}", device)
 
         return DistributedContext(
-            rank=0,
-            local_rank=0,
-            world_size=1,
-            device=device,
-            backend=None,
-            is_distributed=False,
-            process_group_initialized=False,
+            rank = 0,
+            local_rank= 0,
+            world_size= 1,
+            device= device,
+            backend= None,
+            is_distributed= False
         )
 
-    # Partial torchrun environment is invalid.
-    if len(present_variables) != len(env_variables):
-        missing_variables = set(env_variables) - set(present_variables)
+    # read torchrun env vars
+    missing_vars = [var for var in required_variables if var not in os.environ]
+    if missing_vars:
+        raise ValueError("Missing distributed environment variables"
+                         f"{missing_vars}")
 
-        raise ValueError(
-            "Incomplete distributed environment. "
-            f"Missing variables: {sorted(missing_variables)}"
-        )
+    rank = int(os.environ['RANK'])
+    local_rank = int(os.environ['LOCAL_RANK'])
+    world_size = int(os.environ['WORLD_SIZE'])
 
-    try:
-        rank = int(os.environ["RANK"])
-        local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ["WORLD_SIZE"])
-    except ValueError as exc:
-        raise ValueError(
-            "RANK, LOCAL_RANK and WORLD_SIZE must contain integers."
-        ) from exc
+    # validate process information
 
-    # Validate process information.
     if world_size < 1:
-        raise ValueError("WORLD_SIZE must be at least 1.")
+        raise ValueError("WORLD SIZE must be at least 1.")
 
     if rank < 0 or rank >= world_size:
-        raise ValueError(
-            f"RANK must be in [0, {world_size - 1}], got {rank}."
-        )
+        raise ValueError("Invalid global rank")
 
     if local_rank < 0:
         raise ValueError("LOCAL_RANK cannot be negative.")
 
-    # Select the communication backend.
-    backend = config.backend.lower()
+    backend = config.backend.lower().strip()
 
     if backend not in ("nccl", "gloo"):
-        raise ValueError(
-            f"Unsupported backend: {config.backend}. "
-            "Supported backends are 'nccl' and 'gloo'."
-        )
+        raise ValueError(f"Unsupported Backend {backend}")
 
-    # Select the process device.
-    cuda_available = torch.cuda.is_available()
-
+    #select device
     if backend == "nccl":
-        if not cuda_available:
-            raise RuntimeError(
-                "NCCL backend requires CUDA, but CUDA is unavailable."
-            )
+        if not torch.cuda.is_available():
+            raise RuntimeError("NCCL requires cuda but cuda is not available")
 
         if not dist.is_nccl_available():
-            raise RuntimeError(
-                "NCCL backend is not available in this PyTorch installation."
-            )
+            raise RuntimeError("NCCL is not available in this pytorch installation")
 
-        gpu_count = torch.cuda.device_count()
-
-        if local_rank >= gpu_count:
+        if local_rank >= torch.cuda.device_count():
             raise ValueError(
-                f"LOCAL_RANK={local_rank} is invalid. "
-                f"Available GPU count: {gpu_count}."
+                f"Invalid local rank {local_rank}"
+                f"Available GPUs {torch.cuda.device_count()}"
             )
 
-        torch.cuda.set_device(local_rank)
         device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(device)
 
     else:
-        if cuda_available:
-            gpu_count = torch.cuda.device_count()
-
-            if local_rank >= gpu_count:
-                raise ValueError(
-                    f"LOCAL_RANK={local_rank} is invalid. "
-                    f"Available GPU count: {gpu_count}."
-                )
-
-            torch.cuda.set_device(local_rank)
-            device = torch.device("cuda", local_rank)
-        else:
-            device = torch.device("cpu")
-
         if not dist.is_gloo_available():
-            raise RuntimeError(
-                "Gloo backend is not available in this PyTorch installation."
-            )
+            raise RuntimeError("GLOO is not avaialable in this pytorch installation")
 
-    logger.info(
-        "Initializing process group | Backend={} | Rank={} | "
-        "Local Rank={} | World Size={} | Device={}",
-        backend,
-        rank,
-        local_rank,
-        world_size,
-        device,
-    )
+        device = torch.device("cpu")
 
-    try:
-        dist.init_process_group(
-            backend=backend,
-            init_method=config.init_method,
-            rank=rank,
-            world_size=world_size,
-        )
-    except Exception:
-        logger.exception(
-            "Failed to initialize distributed process group."
-        )
-        raise
+    logger.info("Initializing distributed process |"
+                "RANK = {} | Local Rank ={} | world_size = {} | device = {}",
+                rank, local_rank, world_size, device)
 
-    logger.success(
-        "Distributed process group initialized | "
-        "Rank={} | World Size={} | Backend={}",
-        rank,
-        world_size,
-        backend,
-    )
+    #Initialise communication process
+    init_kwargs = {
+        "backend": backend,
+        "init_method": config.init_method,
+        "rank": rank,
+        "world_size": world_size
+    }
 
+    if backend == "nccl":
+        init_kwargs['device_id'] = device
+
+    dist.init_process_group(**init_kwargs)
+
+    logger.success("Communication process initialized | Rank = {} | world_size ={}", rank, world_size)
     return DistributedContext(
-        rank=rank,
-        local_rank=local_rank,
-        world_size=world_size,
-        device=device,
-        backend=backend,
-        is_distributed=world_size > 1,
-        process_group_initialized=True,
+        rank= rank,
+        local_rank= local_rank,
+        world_size= world_size,
+        backend= backend,
+        is_distributed= world_size > 1,
+        device= device
     )
 
-
-def cleanup_distributed() -> None:
-    """
-    Destroy the distributed process group if it is initialized.
-
-    This function is safe to call during normal single-process execution.
-    """
+def cleanup_distributed()-> None:
+    """Destroy the distributed process group."""
 
     if dist.is_initialized():
-        logger.info("Destroying distributed process group.")
+        logger.info("CLeaning up the distribution group")
         dist.destroy_process_group()
-        logger.success("Distributed process group destroyed.")
-    else:
-        logger.debug(
-            "No distributed process group to destroy."
+
+        logger.success("Successfully cleaned up the distribution group")
+
+def wrap_model_with_ddp(
+        model: nn.Module,
+        context : DistributedContext,
+        config: DDPConfig
+        )->nn.Module:
+    
+    """
+    Move the model to the assigned device and wrap it with DDP
+    when distributed execution is enabled.
+
+    Args:
+        model: LLaMA model.
+        context: Distributed process information.
+        config: DDP configuration.
+
+    Returns:
+        Original model for single-process execution,
+        or DistributedDataParallel model for distributed execution.
+    """
+
+    #1 validate inputs 
+    if not isinstance(model, nn.Module):
+        raise TypeError("Model must be a torch.nn.Module instance.")
+
+    if not isinstance(context, DistributedContext):
+        raise TypeError(
+            "context must be a DistributedContext instance."
         )
+
+    if not isinstance(config, DDPConfig):
+        raise TypeError(
+            "config must be a DDPConfig instance."
+        )
+
+    if context.world_size < 1:
+        raise ValueError("world_size must be at least 1.")
+
+    if not 0 <= context.rank < context.world_size:
+        raise ValueError("Invalid rank in DistributedContext.")
+
+    # 2 validate and selct device
+    if context.device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("cuda is unavailable")
+
+        if context.device.index != context.local_rank:
+            raise ValueError(
+                "CUDA device index must match local_rank."
+            )
+
+        torch.cuda.set_device(context.device)
+
+    elif context.device.type != "cpu":
+        raise ValueError(
+            f"Unsupported device type: {context.device.type}"
+        )
+
+    # 3 move model to assigned device 
+    model = model.to(context.device)
+
+    # 4 single process execution : no DDP required
+    if context.world_size == 1:
+        logger.info("Single process model execution | Device = {}", context.device)
+
+        return model
+
+    # 5  Distributed execution requires an initialized process group.
+    if not context.is_distributed:
+        raise ValueError("is_distributed must be true, when world size > 1")
+
+    if not dist.is_initialized():
+        raise ValueError("Initialize the distributed process group before DDP wrapping")
+
+    if dist.get_world_size() != context.world_size:
+        raise ValueError("context world size does not match the process group world size")
+
+    if dist.get_rank() != context.rank:
+        raise ValueError("context rank must be equal to process group rank")
+
+    # # 6. Validate backend and device compatibility.
+    backend = str(dist.get_backend()).lower()
+
+    if context.device.type == "cuda":
+        if backend != "nccl":
+            raise RuntimeError("CUDA DDP requires nccl backend")
+
+        ddp_model = DDP(
+            model,
+            device_ids= [context.device.index],
+            output_device= context.device.index,
+            find_unused_parameters= config.find_unused_parameters,
+            gradient_as_bucket_view= config.gradient_as_bucket_view
+        )
+    else:
+        if backend != "gloo":
+            raise RuntimeError("CPU DDP requires Gloo backend")
+
+        ddp_model = DDP(
+            model,
+            find_unused_parameters= config.find_unused_parameters,
+            gradient_as_bucket_view= config.gradient_as_bucket_view
+        )
+    logger.success(
+        "Model wrapped with DDP | Rank = {} | world size = {} | Device {}",
+        context.rank,
+        context.world_size,
+        context.device
+    )
+    return ddp_model
+
+
+
