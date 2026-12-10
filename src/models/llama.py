@@ -71,7 +71,8 @@ class Llamma(nn.Module):
                 num_query_heads= config.num_attn_heads,
                 num_kv_heads= config.num_kv_heads,
                 dropout= 0.1,
-                rope_base= config.rope_theta
+                rope_base= config.rope_theta,
+                attention_backend= config.attention_backend,
             )
 
             feed_forward = SwiGLU(

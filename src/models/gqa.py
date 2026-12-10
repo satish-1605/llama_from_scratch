@@ -5,6 +5,8 @@ import torch.nn as nn
 from src.models.attention import ScaledDotProductAttention
 from src.models.rope import (RotaryEmbedding, apply_rotary_pos_emb)
 
+from src.ops.flash_attention_triton import flash_attention_triton
+
 class GroupedQueryAttention(nn.Module):
     """
     Implements GQA projections and tensor transformations.
@@ -39,7 +41,9 @@ class GroupedQueryAttention(nn.Module):
                  num_query_heads:int, 
                  num_kv_heads:int,
                  dropout : float = 0.0,
-                 rope_base : float = 10000.0)->None:
+                 rope_base : float = 10000.0,
+                 attention_backend : str = "sdpa"
+                 )->None:
         super().__init__()
 
         if hidden_dim <= 0:
@@ -70,13 +74,23 @@ class GroupedQueryAttention(nn.Module):
                 f"divisible by num_kv_heads ({num_kv_heads})."
             )
 
+        if attention_backend not in ("sdpa", "triton_flash"):
+            raise ValueError(
+                f"Unsupported attention backend: {attention_backend}. "
+                "Supported: sdpa, triton_flash."
+            )
+
         self.hidden_dim = hidden_dim
         self.num_query_heads = num_query_heads
         self.num_kv_heads = num_kv_heads
 
         self.head_dim = hidden_dim // num_query_heads
+
         self.num_query_groups = (num_query_heads // num_kv_heads)
+
         self.kv_dim = num_kv_heads * self.head_dim
+
+        self.attention_backend = attention_backend
 
         # query projection D -> Hq * Dh
         self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
@@ -98,14 +112,14 @@ class GroupedQueryAttention(nn.Module):
         self.attention = ScaledDotProductAttention(dropout=dropout)
 
         logger.info(
-            "Initialized GQA: hidden_dim {}, "
-            "query_heads={}, kv_heads={}, "
-            "head_dim={}, query_groups={}",
-            self.hidden_dim,
-            self.num_query_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            self.num_query_groups,
+        "Initialized GQA | hidden_dim={} | "
+        "query_heads={} | kv_heads={} | "
+        "head_dim={} | backend={}",
+        self.hidden_dim,
+        self.num_query_heads,
+        self.num_kv_heads,
+        self.head_dim,
+        self.attention_backend,
         )
 
     def split_query_heads(self, x:torch.Tensor)->torch.Tensor:
@@ -271,19 +285,20 @@ class GroupedQueryAttention(nn.Module):
     ) -> torch.Tensor:
 
         """
-        Generate Query, Key and Value representations.
+        Execute Grouped Query Attention.
 
-        Args:
-            x: Input tensor [B, T, D].
+        Supports:
+            - Existing PyTorch attention backend.
+            - Native GQA Triton FlashAttention forward backend.
 
-        Returns:
-            q: [B, Hq, T, Dh]
-            k: [B, Hkv, T, Dh]
-            v: [B, Hkv, T, Dh]
+        Input:
+            x: [B, T, hidden_dim]
 
-        Note:
-            Actual attention computation is not included.
+        Output:
+            [B, T, hidden_dim]
         """
+        if not isinstance(x, torch.Tensor):
+            raise TypeError("Input x must be a torch.Tensor.")
 
         if x.ndim != 3:
             raise ValueError(
@@ -319,10 +334,37 @@ class GroupedQueryAttention(nn.Module):
             sin=sin
         )
 
-        # Scaled Dot-Product Attention
-        attention_output = self.attention(
-            q, k, v, is_causal=is_causal
-        )
+        # Select attention backend
+        if self.attention_backend == "sdpa":
+            attention_output = self.attention(
+                q, k, v, is_causal=is_causal
+            )
+        elif self.attention_backend == "triton_flash":
+            if not is_causal:
+                raise ValueError(
+                "Triton FlashAttention currently supports "
+                "causal attention only."
+            )
+
+            if self.training:
+                raise RuntimeError(
+                    "Triton FlashAttention is forward-only. "
+                    "Use sdpa backend during training."
+                )
+
+            if torch.is_grad_enabled():
+                raise RuntimeError(
+                    "Triton FlashAttention requires gradients to be "
+                    "disabled. Use torch.inference_mode() or "
+                    "torch.no_grad()."
+                )
+
+            attention_output = flash_attention_triton(q, k, v)
+
+        else:
+            raise RuntimeError(
+                f"Invalid attention backend: {self.attention_backend}"
+            )
 
         # Merge heads + output projection
         output = self.project_output(attention_output)

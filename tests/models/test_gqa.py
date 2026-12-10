@@ -1,10 +1,10 @@
-
 import pytest
 import torch
 import torch.nn as nn
-
+import torch.nn.functional as F
+from src.ops.flash_attention_triton import flash_attention_triton
 from src.models.gqa import GroupedQueryAttention
-
+from configs.model_config import ModelConfig
 
 @pytest.fixture
 def gqa():
@@ -373,3 +373,129 @@ def test_input_gradient_flow(gqa):
 
     assert x.grad is not None
     assert x.grad.shape == x.shape
+
+### gqa flash attention
+def test_native_gqa_flash_attention():
+
+    device = "cuda"
+    dtype = torch.bfloat16
+
+    torch.manual_seed(42)
+
+    B, Hq, Hkv, T, D = 2, 6, 2, 128, 64
+
+    q = torch.randn(B, Hq, T, D, device=device, dtype=dtype)
+    k = torch.randn(B, Hkv, T, D, device=device, dtype=dtype)
+    v = torch.randn(B, Hkv, T, D, device=device, dtype=dtype)
+
+    with torch.inference_mode():
+
+        actual = flash_attention_triton(q, k, v)
+
+        # Reference: PyTorch GQA attention
+        expected = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=True,
+            enable_gqa=True,
+        )
+
+    assert actual.shape == (B, Hq, T, D)
+
+    max_diff = (actual - expected).abs().max().item()
+
+    print("Maximum difference:", max_diff)
+
+    assert torch.allclose(
+        actual,
+        expected,
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+def test_gqa_triton_integration():
+
+    device = "cuda"
+    dtype = torch.bfloat16
+
+    torch.manual_seed(42)
+
+    sdpa_model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        dropout=0.1,
+        attention_backend="sdpa",
+    ).to(device=device, dtype=dtype)
+
+    triton_model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        dropout=0.1,
+        attention_backend="triton_flash",
+    ).to(device=device, dtype=dtype)
+
+    triton_model.load_state_dict(sdpa_model.state_dict())
+
+    sdpa_model.eval()
+    triton_model.eval()
+
+    x = torch.randn(
+        2, 128, 384,
+        device=device,
+        dtype=dtype,
+    )
+
+    with torch.inference_mode():
+
+        expected = sdpa_model(x)
+        actual = triton_model(x)
+
+    assert actual.shape == (2, 128, 384)
+
+    max_diff = (actual - expected).abs().max().item()
+
+    print("GQA integration difference:", max_diff)
+
+    assert torch.allclose(
+        actual,
+        expected,
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+def test_triton_rejects_training_mode():
+
+    model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        attention_backend="triton_flash",
+    ).cuda()
+
+    model.train()
+
+    x = torch.randn(2, 128, 384, device="cuda")
+
+    with torch.inference_mode():
+        with pytest.raises(RuntimeError, match="forward-only"):
+            model(x)
+
+
+def test_attention_backend_config():
+
+    config = ModelConfig(
+        attention_backend="triton_flash"
+    )
+
+    assert config.attention_backend == "triton_flash"
+
+
+def test_invalid_attention_backend():
+
+    with pytest.raises(ValueError):
+        ModelConfig(
+            attention_backend="invalid_backend"
+        )
