@@ -10,4 +10,5 @@ sentencepiece
 safetensors
 loguru
 pytest
-triton-windows<3.9
+triton
+#triton-windows<3.9

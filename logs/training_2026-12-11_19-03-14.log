@@ -1,0 +1,39 @@
+2026-12-11 19:03:14.215 +00:00 | INFO     | __main__:setup_logging:50 - Logging initialized.
+2026-12-11 19:03:14.216 +00:00 | INFO     | __main__:main:101 - Starting training | World Size=2 | Device=cuda:0
+2026-12-11 19:03:14.224 +00:00 | INFO     | src.data.dataset:load_packed_datasets:62 - Packed datasets loaded | Train=23563 | Validation=2304
+2026-12-11 19:03:14.224 +00:00 | INFO     | src.data.dataset:create_distributed_sampler:142 - DistributedSampler created | Rank=0 | Replicas=2 | Dataset Size=23563 | Samples per Rank=11781
+2026-12-11 19:03:14.224 +00:00 | INFO     | __main__:main:143 - Dataset sizes | Train=23563 | Validation=2304
+2026-12-11 19:03:14.224 +00:00 | INFO     | __main__:main:149 - DataLoader batches | Train=736 | Validation=144
+2026-12-11 19:03:14.299 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.299 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.299 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.306 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.309 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.309 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.309 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.316 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.318 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.318 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.318 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.325 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.327 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.328 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.328 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.334 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.337 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.337 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.337 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.345 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.348 +00:00 | INFO     | src.models.rope:__init__:90 - Initialised Rotary Embedding : head_dim 64 | base 10000.0
+2026-12-11 19:03:14.348 +00:00 | INFO     | src.models.attention:__init__:242 - Initialized ScaledDotProductAttention with dropout 0.1
+2026-12-11 19:03:14.348 +00:00 | INFO     | src.models.gqa:__init__:114 - Initialized GQA | hidden_dim=384 | query_heads=6 | kv_heads=2 | head_dim=64 | backend=sdpa
+2026-12-11 19:03:14.354 +00:00 | INFO     | src.models.transformer_block:__init__:62 - Initialized TransformerBlock | d_model=384 | attention=GroupedQueryAttention | feed_forward=SwiGLU
+2026-12-11 19:03:14.355 +00:00 | INFO     | src.models.llama:__init__:114 - Initialized LlamaModel | vocab_size=32000 | hidden_size=384 | num_layers=6 | num_attention_heads=6 | num_kv_heads=2 | tied_embeddings=True
+2026-12-11 19:03:14.433 +00:00 | INFO     | src.models.initialization:initialize_llama_weights:76 - Initialized LLaMA weights | layers=6 | init_std=0.02000 | residual_std=0.005774 | residual_projections=12
+2026-12-11 19:03:14.434 +00:00 | INFO     | __main__:build_model:72 - Model initialized | Total Parameters=21.73M
+2026-12-11 19:03:15.279 +00:00 | SUCCESS  | src.training.distributed:wrap_model_with_ddp:266 - Model wrapped with DDP | Rank = 0 | world size = 2 | Device cuda:0
+2026-12-11 19:03:15.280 +00:00 | INFO     | src.training.optimizer:create_adamw_optimizer:113 - AdamW optimizer initialized | LR=0.0003 | Betas=(0.9, 0.95) | Epsilon=1e-08 | Weight Decay=0.1
+2026-12-11 19:03:15.281 +00:00 | INFO     | src.training.optimizer:create_adamw_optimizer:119 - Decay parameters: 21,725,184 | No-decay parameters: 4,992 | Total trainable parameters: 21,730,176
+2026-12-11 19:03:15.281 +00:00 | INFO     | src.training.scheduler:create_warmup_cosine_scheduler:100 - Warmup + Cosine LR Scheduler initialized | Total Steps=10,000 | Warmup Steps=500 | Minimum LR Ratio=0.1
+2026-12-11 19:03:15.281 +00:00 | INFO     | src.training.distributed:cleanup_distributed:159 - CLeaning up the distribution group
+2026-12-11 19:03:15.770 +00:00 | SUCCESS  | src.training.distributed:cleanup_distributed:162 - Successfully cleaned up the distribution group

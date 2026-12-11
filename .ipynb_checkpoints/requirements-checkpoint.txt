@@ -1,0 +1,14 @@
+torch
+transformers
+tokenizers
+datasets
+numpy
+tqdm
+matplotlib
+tensorboard
+sentencepiece
+safetensors
+loguru
+pytest
+triton
+#triton-windows<3.9

@@ -8,13 +8,15 @@ Supports:
     - Multi-GPU Distributed Data Parallel training.
     - Gradient accumulation with DDP no_sync().
     - DistributedSampler epoch management.
-    - Rank-zero validation, logging and checkpointing.
+    - Rank-zero validation and checkpointing.
+    - Mixed precision training.
+    - Checkpoint resumption.
 """
 
 from contextlib import nullcontext
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Iterable, List, Tuple, Union
+from typing import Iterable, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
@@ -47,11 +49,11 @@ class Trainer:
         optimizer: Optimizer,
         train_loader: Iterable,
         config: TrainConfig,
-        scheduler: LRScheduler = None,
-        val_loader: Iterable = None,
+        scheduler: Optional[LRScheduler] = None,
+        val_loader: Optional[Iterable] = None,
         device: Union[str, torch.device] = "cpu",
         checkpoint_dir: str = "artifacts/checkpoints",
-        distributed_context: DistributedContext = None,
+        distributed_context: Optional[DistributedContext] = None,
     ) -> None:
 
         if not isinstance(model, nn.Module):
@@ -63,7 +65,9 @@ class Trainer:
         if not isinstance(config, TrainConfig):
             raise TypeError("config must be a TrainConfig instance.")
 
-        if scheduler is not None and not isinstance(scheduler, LRScheduler):
+        if scheduler is not None and not isinstance(
+            scheduler, LRScheduler
+        ):
             raise TypeError("scheduler must be a PyTorch LRScheduler.")
 
         if not isinstance(device, (str, torch.device)):
@@ -77,11 +81,11 @@ class Trainer:
             )
 
         if config.max_steps < 1:
-            raise ValueError("max_steps must be greater than zero.")
+            raise ValueError("max_steps must be positive.")
 
         if config.gradient_accumulation_step < 1:
             raise ValueError(
-                "gradient_accumulation_step must be greater than zero."
+                "gradient_accumulation_step must be positive."
             )
 
         if config.max_grad_norm <= 0:
@@ -90,13 +94,43 @@ class Trainer:
         self.model = model
         self.optimizer = optimizer
         self.scheduler = scheduler
-
         self.config = config
+
+        # IMPORTANT: Initialize device BEFORE precision checks.
         self.device = torch.device(device)
+
+        precision_map = {
+            "bfloat16": torch.bfloat16,
+            "float16": torch.float16,
+            "float32": None,
+        }
+
+        if config.dtype not in precision_map:
+            raise ValueError(
+                f"Unsupported training dtype: {config.dtype}"
+            )
+
+        self.autocast_dtype = precision_map[config.dtype]
+
+        if (
+            self.autocast_dtype == torch.bfloat16
+            and self.device.type == "cuda"
+            and not torch.cuda.is_bf16_supported()
+        ):
+            raise RuntimeError(
+                "BF16 is not supported on the selected CUDA device."
+            )
+
+        if (
+            self.autocast_dtype == torch.float16
+            and self.device.type == "cpu"
+        ):
+            raise ValueError(
+                "FP16 autocast is not supported by this training setup on CPU."
+            )
 
         self.train_loader = train_loader
         self.val_loader = val_loader
-
         self.distributed_context = distributed_context
 
         self.rank = (
@@ -129,21 +163,30 @@ class Trainer:
                 exist_ok=True,
             )
 
-        # Model is already moved to its device before DDP wrapping.
-        # Avoid moving a DDP model again here.
-
         logger.info(
             "Trainer initialized | Rank={} | World Size={} | "
-            "Device={} | DDP={}",
+            "Device={} | DDP={} | Precision={}",
             self.rank,
             self.world_size,
             self.device,
             self.is_distributed,
+            config.dtype,
+        )
+
+    def _autocast_context(self):
+        """Return configured mixed-precision context."""
+
+        if self.autocast_dtype is None:
+            return nullcontext()
+
+        return torch.autocast(
+            device_type=self.device.type,
+            dtype=self.autocast_dtype,
         )
 
     @property
     def model_without_ddp(self) -> nn.Module:
-        """Return the underlying model without the DDP wrapper."""
+        """Return underlying model without DDP wrapper."""
 
         if isinstance(self.model, DDP):
             return self.model.module
@@ -166,9 +209,7 @@ class Trainer:
         if not isinstance(input_ids, Tensor) or not isinstance(
             labels, Tensor
         ):
-            raise TypeError(
-                "input_ids and labels must be torch.Tensor."
-            )
+            raise TypeError("Batch elements must be tensors.")
 
         if input_ids.ndim != 2 or labels.ndim != 2:
             raise ValueError(
@@ -189,21 +230,25 @@ class Trainer:
         if labels.dtype not in (torch.int32, torch.int64):
             raise TypeError("labels must contain integer token IDs.")
 
-        input_ids = input_ids.to(
-            device=self.device,
-            dtype=torch.long,
-            non_blocking=True,
+        return (
+            input_ids.to(
+                device=self.device,
+                dtype=torch.long,
+                non_blocking=True,
+            ),
+            labels.to(
+                device=self.device,
+                dtype=torch.long,
+                non_blocking=True,
+            ),
         )
 
-        labels = labels.to(
-            device=self.device,
-            dtype=torch.long,
-            non_blocking=True,
-        )
+    def _synchronize_processes(self) -> None:
+        """Synchronize all distributed processes."""
 
-        return input_ids, labels
+        if self.is_distributed:
+            dist.barrier()
 
-    
     def _save_checkpoint(self, filename: str) -> None:
         """Save checkpoint on global rank zero only."""
 
@@ -244,12 +289,6 @@ class Trainer:
             filename,
         )
 
-    def _synchronize_processes(self) -> None:
-        """Wait until all distributed processes reach this point."""
-
-        if self.is_distributed:
-            dist.barrier()
-
     def resume_from_checkpoint(self, path: str) -> None:
         """Restore model, optimizer, scheduler and training progress."""
 
@@ -265,13 +304,12 @@ class Trainer:
         self.global_step = int(metadata["global_step"])
         self.best_val_loss = float(metadata["best_val_loss"])
 
-        if self.is_distributed:
-            dist.barrier()
-
         if self.global_step > self.config.max_steps:
             raise ValueError(
                 "Checkpoint global_step exceeds configured max_steps."
             )
+
+        self._synchronize_processes()
 
         if self.is_main_process:
             logger.success(
@@ -280,14 +318,8 @@ class Trainer:
                 self.best_val_loss,
             )
 
-        self._synchronize_processes()
-
     def evaluate(self):
-        """
-        Evaluate on rank zero and distribute metrics to all ranks.
-
-        Other ranks wait for the validation result.
-        """
+        """Evaluate on rank zero and broadcast metrics to all ranks."""
 
         if self.val_loader is None:
             raise RuntimeError(
@@ -301,6 +333,7 @@ class Trainer:
                 criterion=self.criterion,
                 device=self.device,
                 max_batches=self.config.eval_steps,
+                autocast_dtype=self.autocast_dtype,
             )
 
         payload = [None]
@@ -313,6 +346,7 @@ class Trainer:
                     criterion=self.criterion,
                     device=self.device,
                     max_batches=self.config.eval_steps,
+                    autocast_dtype=self.autocast_dtype,
                 )
 
                 payload[0] = {
@@ -352,12 +386,7 @@ class Trainer:
         return None
 
     def train(self) -> List[float]:
-        """
-        Execute training for max_steps optimizer updates.
-
-        DDP synchronizes gradients automatically on the final
-        micro-batch of each gradient accumulation cycle.
-        """
+        """Execute training for max_steps optimizer updates."""
 
         if self.global_step >= self.config.max_steps:
             if self.is_main_process:
@@ -382,9 +411,7 @@ class Trainer:
         step_losses = []
         last_eval_step = None
 
-        accumulation_steps = (
-            self.config.gradient_accumulation_step
-        )
+        accumulation_steps = self.config.gradient_accumulation_step
 
         if self.is_main_process:
             logger.info(
@@ -414,7 +441,6 @@ class Trainer:
 
                     try:
                         batch = next(data_iterator)
-
                     except StopIteration as exc:
                         raise RuntimeError(
                             "Training DataLoader is empty."
@@ -422,36 +448,38 @@ class Trainer:
 
                 input_ids, labels = self._prepare_batch(batch)
 
-                # Synchronize only on the final micro-batch.
                 should_sync = (
                     micro_step == accumulation_steps - 1
                 )
 
-                if isinstance(self.model, DDP) and not should_sync:
-                    sync_context = self.model.no_sync()
-                else:
-                    sync_context = nullcontext()
+                sync_context = (
+                    self.model.no_sync()
+                    if isinstance(self.model, DDP) and not should_sync
+                    else nullcontext()
+                )
 
+                # DDP no_sync must cover both forward and backward.
                 with sync_context:
 
-                    logits = self.model(input_ids)
+                    with self._autocast_context():
+                        logits = self.model(input_ids)
 
-                    if not isinstance(logits, Tensor):
-                        raise TypeError(
-                            "Model must return logits as a Tensor."
-                        )
+                        if not isinstance(logits, Tensor):
+                            raise TypeError(
+                                "Model must return logits as a Tensor."
+                            )
 
-                    if logits.ndim != 3:
-                        raise ValueError(
-                            "Logits must have shape [B, T, V]."
-                        )
+                        if logits.ndim != 3:
+                            raise ValueError(
+                                "Logits must have shape [B, T, V]."
+                            )
 
-                    if logits.shape[:2] != labels.shape:
-                        raise ValueError(
-                            "Logits and labels dimensions do not match."
-                        )
+                        if logits.shape[:2] != labels.shape:
+                            raise ValueError(
+                                "Logits and labels dimensions do not match."
+                            )
 
-                    loss = self.criterion(logits, labels)
+                        loss = self.criterion(logits, labels)
 
                     if not torch.isfinite(loss):
                         raise RuntimeError(
@@ -459,6 +487,7 @@ class Trainer:
                             f"{self.global_step + 1}."
                         )
 
+                    # Exactly ONE backward call per micro-batch.
                     (loss / accumulation_steps).backward()
 
                 valid_tokens = labels.ne(-100).sum().item()
@@ -466,7 +495,6 @@ class Trainer:
                 accumulated_loss += (
                     loss.detach().item() * valid_tokens
                 )
-
                 accumulated_tokens += valid_tokens
 
             if accumulated_tokens == 0:
@@ -493,9 +521,21 @@ class Trainer:
 
             self.global_step += 1
 
-            average_loss = (
-                accumulated_loss / accumulated_tokens
+            loss_stats = torch.tensor(
+                [accumulated_loss, accumulated_tokens],
+                dtype=torch.float64,
+                device=self.device,
             )
+
+            if self.is_distributed:
+                dist.all_reduce(
+                    loss_stats,
+                    op=dist.ReduceOp.SUM,
+                )
+
+            average_loss = (
+                loss_stats[0] / loss_stats[1]
+            ).item()
 
             step_losses.append(average_loss)
 
@@ -512,18 +552,18 @@ class Trainer:
                     current_lr,
                 )
 
-            # Validation
+            # Periodic validation.
             if (
                 self.val_loader is not None
                 and self.config.eval_interval > 0
                 and self.global_step % self.config.eval_interval == 0
             ):
+
                 metrics = self.evaluate()
                 val_loss = metrics["val_loss"]
 
                 if val_loss < self.best_val_loss:
                     self.best_val_loss = val_loss
-
                     self._save_checkpoint("best.pt")
 
                     if self.is_main_process:
@@ -537,10 +577,9 @@ class Trainer:
                 last_eval_step = self.global_step
 
                 self.model.train()
-
                 self._synchronize_processes()
 
-            # Periodic latest checkpoint
+            # Periodic latest checkpoint.
             if (
                 self.config.save_interval > 0
                 and self.global_step % self.config.save_interval == 0
@@ -548,11 +587,12 @@ class Trainer:
                 self._save_checkpoint("latest.pt")
                 self._synchronize_processes()
 
-        # Final validation
+        # Final validation.
         if (
             self.val_loader is not None
             and last_eval_step != self.global_step
         ):
+
             metrics = self.evaluate()
             val_loss = metrics["val_loss"]
 
@@ -562,16 +602,16 @@ class Trainer:
 
                 if self.is_main_process:
                     logger.success(
-                        "New best checkpoint | Step={} | Val Loss={:.6f}",
+                        "New best checkpoint | Step={} | "
+                        "Val Loss={:.6f}",
                         self.global_step,
                         val_loss,
                     )
 
             self.model.train()
-
             self._synchronize_processes()
 
-        # Final checkpoint
+        # Final latest checkpoint.
         self._save_checkpoint("latest.pt")
         self._synchronize_processes()
 
