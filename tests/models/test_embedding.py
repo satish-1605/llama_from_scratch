@@ -1,7 +1,7 @@
 
 import torch
 
-from src.model.embeddings import TokenEmbedding, TiedLMHead
+from src.models.embeddings import TokenEmbedding, TiedLMHead
 
 
 def test_embedding_output_shape():

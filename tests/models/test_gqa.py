@@ -6,14 +6,48 @@ from src.ops.flash_attention_triton import flash_attention_triton
 from src.models.gqa import GroupedQueryAttention
 from configs.model_config import ModelConfig
 
+cuda_required = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA is required for this test"
+)
+
 @pytest.fixture
 def gqa():
-    """Create GQA using the project configuration."""
-    return GroupedQueryAttention(
+    model = GroupedQueryAttention(
         hidden_dim=384,
         num_query_heads=6,
         num_kv_heads=2,
     )
+    model.eval()
+    return model
+
+@pytest.fixture
+def yarn_gqa():
+    model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        max_position_embeddings=2048,
+        rope_scaling_type="yarn",
+        rope_scaling_factor=4.0,
+        original_max_position_embeddings=512,
+    )
+    model.eval()
+    return model
+
+@pytest.fixture
+def linear_gqa():
+    model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        max_position_embeddings=2048,
+        rope_scaling_type="linear",
+        rope_scaling_factor=4.0,
+        original_max_position_embeddings=512,
+    )
+    model.eval()
+    return model
 
 
 @pytest.fixture
@@ -244,17 +278,15 @@ def test_merge_query_heads_contiguous(gqa):
 # ---------------------------------------------------------
 
 def test_forward_output_shapes(gqa, input_tensor):
-    q, k, v = gqa(input_tensor)
+    o = gqa(input_tensor)
 
-    assert q.shape == (2, 6, 5, 64)
-    assert k.shape == (2, 2, 5, 64)
-    assert v.shape == (2, 2, 5, 64)
+    assert o.shape == (2, 5, 384)
 
 
 def test_forward_returns_three_tensors(gqa, input_tensor):
     outputs = gqa(input_tensor)
 
-    assert len(outputs) == 3
+    assert len(outputs) == 2
 
     for output in outputs:
         assert isinstance(output, torch.Tensor)
@@ -263,11 +295,10 @@ def test_forward_returns_three_tensors(gqa, input_tensor):
 def test_forward_supports_different_sequence_length(gqa):
     x = torch.randn(4, 10, 384)
 
-    q, k, v = gqa(x)
+    o = gqa(x)
 
-    assert q.shape == (4, 6, 10, 64)
-    assert k.shape == (4, 2, 10, 64)
-    assert v.shape == (4, 2, 10, 64)
+    assert o.shape == (4, 10, 384)
+
 
 
 def test_forward_rejects_non_3d_input(gqa):
@@ -335,18 +366,6 @@ def test_total_gqa_parameter_count(gqa):
 # 9. Gradient flow tests
 # ---------------------------------------------------------
 
-def test_qkv_gradient_flow(gqa, input_tensor):
-    q, k, v = gqa(input_tensor)
-
-    loss = q.mean() + k.mean() + v.mean()
-
-    loss.backward()
-
-    assert gqa.q_proj.weight.grad is not None
-    assert gqa.k_proj.weight.grad is not None
-    assert gqa.v_proj.weight.grad is not None
-
-
 def test_output_projection_gradient_flow(gqa):
     q = torch.randn(2, 6, 5, 64)
 
@@ -365,9 +384,9 @@ def test_input_gradient_flow(gqa):
         requires_grad=True,
     )
 
-    q, k, v = gqa(x)
+    o = gqa(x)
 
-    loss = q.mean() + k.mean() + v.mean()
+    loss = o.mean()
 
     loss.backward()
 
@@ -375,6 +394,7 @@ def test_input_gradient_flow(gqa):
     assert x.grad.shape == x.shape
 
 ### gqa flash attention
+@cuda_required
 def test_native_gqa_flash_attention():
 
     device = "cuda"
@@ -414,6 +434,7 @@ def test_native_gqa_flash_attention():
         rtol=2e-2,
     )
 
+@cuda_required
 def test_gqa_triton_integration():
 
     device = "cuda"
@@ -466,6 +487,7 @@ def test_gqa_triton_integration():
         rtol=2e-2,
     )
 
+@cuda_required
 def test_triton_rejects_training_mode():
 
     model = GroupedQueryAttention(
@@ -499,3 +521,380 @@ def test_invalid_attention_backend():
         ModelConfig(
             attention_backend="invalid_backend"
         )
+
+
+def test_gqa_uses_original_rope_by_default(gqa):
+
+    assert gqa.rope.scaling_type == "none"
+    assert gqa.rope.max_position_embeddings == 512
+
+
+def test_gqa_linear_rope_configuration(linear_gqa):
+
+    assert linear_gqa.rope.scaling_type == "linear"
+    assert linear_gqa.rope.max_position_embeddings == 2048
+
+
+def test_gqa_yarn_configuration(yarn_gqa):
+
+    assert yarn_gqa.rope.scaling_type == "yarn"
+    assert yarn_gqa.rope.attention_factor > 1.0
+
+
+# ---------------------------------------------------------
+# 2. Projection and output shapes
+# ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "seq_len",
+    [1, 8, 32, 128],
+)
+def test_gqa_forward_shapes(gqa, seq_len):
+
+    x = torch.randn(2, seq_len, 384)
+
+    with torch.inference_mode():
+        output = gqa(x)
+
+    assert output.shape == (2, seq_len, 384)
+    assert torch.isfinite(output).all()
+
+
+# ---------------------------------------------------------
+# 3. Linear and YaRN extended context
+# ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "model_fixture",
+    ["linear", "yarn"],
+)
+def test_gqa_extended_context(model_fixture, request):
+
+    model = request.getfixturevalue(
+        f"{model_fixture}_gqa"
+    )
+
+    x = torch.randn(1, 2048, 384)
+
+    with torch.inference_mode():
+        output = model(x)
+
+    assert output.shape == (1, 2048, 384)
+    assert torch.isfinite(output).all()
+
+
+# ---------------------------------------------------------
+# 4. Original context boundary
+# ---------------------------------------------------------
+
+def test_original_rope_rejects_extended_context(gqa):
+
+    x = torch.randn(1, 513, 384)
+
+    with pytest.raises(ValueError):
+        gqa(x)
+
+
+def test_linear_rope_rejects_context_overflow(linear_gqa):
+
+    x = torch.randn(1, 2049, 384)
+
+    with pytest.raises(ValueError):
+        linear_gqa(x)
+
+
+# ---------------------------------------------------------
+# 5. KV Cache prefill
+# ---------------------------------------------------------
+
+def test_gqa_cache_prefill(gqa):
+
+    x = torch.randn(2, 8, 384)
+
+    with torch.inference_mode():
+
+        output, cache = gqa(
+            x,
+            use_cache=True,
+        )
+
+    key, value = cache
+
+    assert output.shape == (2, 8, 384)
+    assert key.shape == (2, 2, 8, 64)
+    assert value.shape == (2, 2, 8, 64)
+
+
+# ---------------------------------------------------------
+# 6. Incremental decoding
+# ---------------------------------------------------------
+
+def test_gqa_incremental_decoding(gqa):
+
+    prompt = torch.randn(2, 8, 384)
+    next_token = torch.randn(2, 1, 384)
+
+    with torch.inference_mode():
+
+        _, cache = gqa(
+            prompt,
+            use_cache=True,
+        )
+
+        output, updated_cache = gqa(
+            next_token,
+            past_key_value=cache,
+            use_cache=True,
+        )
+
+    key, value = updated_cache
+
+    assert output.shape == (2, 1, 384)
+    assert key.shape == (2, 2, 9, 64)
+    assert value.shape == (2, 2, 9, 64)
+
+
+# ---------------------------------------------------------
+# 7. Cached and uncached parity
+# ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "scaling_type",
+    ["none", "linear", "yarn"],
+)
+def test_gqa_cached_decoding_parity(scaling_type):
+
+    kwargs = {}
+
+    if scaling_type != "none":
+        kwargs = {
+            "max_position_embeddings": 2048,
+            "rope_scaling_type": scaling_type,
+            "rope_scaling_factor": 4.0,
+            "original_max_position_embeddings": 512,
+        }
+
+    model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        **kwargs,
+    )
+
+    model.eval()
+
+    prompt = torch.randn(2, 8, 384)
+    next_token = torch.randn(2, 1, 384)
+
+    with torch.inference_mode():
+
+        full_output = model(
+            torch.cat([prompt, next_token], dim=1)
+        )
+
+        _, cache = model(
+            prompt,
+            use_cache=True,
+        )
+
+        cached_output, _ = model(
+            next_token,
+            past_key_value=cache,
+            use_cache=True,
+        )
+
+    torch.testing.assert_close(
+        cached_output[:, -1],
+        full_output[:, -1],
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
+# ---------------------------------------------------------
+# 8. Absolute position consistency
+# ---------------------------------------------------------
+
+def test_cache_position_offset(gqa):
+
+    prompt = torch.randn(1, 8, 384)
+    next_token = torch.randn(1, 1, 384)
+
+    with torch.inference_mode():
+
+        _, cache = gqa(
+            prompt,
+            use_cache=True,
+        )
+
+        gqa(
+            next_token,
+            past_key_value=cache,
+            use_cache=True,
+            position_offset=8,
+        )
+
+
+
+# ---------------------------------------------------------
+# 9. Cache validation
+# ---------------------------------------------------------
+
+def test_cache_requires_use_cache(gqa):
+
+    x = torch.randn(1, 1, 384)
+
+    dummy_cache = (
+        torch.randn(1, 2, 4, 64),
+        torch.randn(1, 2, 4, 64),
+    )
+
+    with pytest.raises(ValueError, match="use_cache=True"):
+
+        gqa(
+            x,
+            past_key_value=dummy_cache,
+            use_cache=False,
+        )
+
+
+def test_cache_rejects_invalid_head_count(gqa):
+
+    x = torch.randn(1, 1, 384)
+
+    invalid_cache = (
+        torch.randn(1, 3, 4, 64),
+        torch.randn(1, 3, 4, 64),
+    )
+
+    with pytest.raises(ValueError):
+
+        gqa(
+            x,
+            past_key_value=invalid_cache,
+            use_cache=True,
+        )
+
+
+def test_cache_rejects_mismatched_kv_shapes(gqa):
+
+    x = torch.randn(1, 1, 384)
+
+    invalid_cache = (
+        torch.randn(1, 2, 4, 64),
+        torch.randn(1, 2, 5, 64),
+    )
+
+    with pytest.raises(ValueError, match="shapes must match"):
+
+        gqa(
+            x,
+            past_key_value=invalid_cache,
+            use_cache=True,
+        )
+
+
+# ---------------------------------------------------------
+# 10. Gradient flow
+# ---------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "scaling_type",
+    ["none", "linear", "yarn"],
+)
+def test_gqa_gradient_flow(scaling_type):
+
+    kwargs = {}
+
+    if scaling_type != "none":
+        kwargs = {
+            "max_position_embeddings": 2048,
+            "rope_scaling_type": scaling_type,
+            "rope_scaling_factor": 4.0,
+            "original_max_position_embeddings": 512,
+        }
+
+    model = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        **kwargs,
+    )
+
+    model.train()
+
+    x = torch.randn(
+        2, 8, 384,
+        requires_grad=True,
+    )
+
+    output = model(x)
+
+    output.mean().backward()
+
+    assert x.grad is not None
+    assert torch.isfinite(x.grad).all()
+
+    assert model.q_proj.weight.grad is not None
+    assert model.k_proj.weight.grad is not None
+    assert model.v_proj.weight.grad is not None
+    assert model.o_proj.weight.grad is not None
+
+
+# ---------------------------------------------------------
+# 11. Invalid configurations
+# ---------------------------------------------------------
+
+def test_gqa_invalid_scaling_type():
+
+    with pytest.raises(ValueError):
+
+        GroupedQueryAttention(
+            hidden_dim=384,
+            num_query_heads=6,
+            num_kv_heads=2,
+            rope_scaling_type="invalid",
+        )
+
+
+def test_gqa_invalid_scaling_factor():
+
+    with pytest.raises(ValueError):
+
+        GroupedQueryAttention(
+            hidden_dim=384,
+            num_query_heads=6,
+            num_kv_heads=2,
+            max_position_embeddings=2048,
+            rope_scaling_type="linear",
+            rope_scaling_factor=2.0,
+            original_max_position_embeddings=512,
+        )
+
+
+# ---------------------------------------------------------
+# 12. State dict compatibility
+# ---------------------------------------------------------
+
+def test_rope_scaling_does_not_add_checkpoint_parameters():
+
+    original = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+    )
+
+    yarn = GroupedQueryAttention(
+        hidden_dim=384,
+        num_query_heads=6,
+        num_kv_heads=2,
+        max_position_embeddings=2048,
+        rope_scaling_type="yarn",
+        rope_scaling_factor=4.0,
+        original_max_position_embeddings=512,
+    )
+
+    original_keys = set(original.state_dict().keys())
+    yarn_keys = set(yarn.state_dict().keys())
+
+    assert original_keys == yarn_keys

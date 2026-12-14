@@ -295,11 +295,10 @@ class ScaledDotProductAttention(nn.Module):
         if seq_k != seq_v:
             raise ValueError("K and V must have the same sequence length")
 
-        if is_causal and seq_q != seq_k:
+        if is_causal and seq_q > seq_k:
             raise ValueError(
-                "Causal attention currently requires equal Query "
-                "and Key sequence lengths. Offset-aware causal "
-                "masking will be handled with KV cache."
+                "Causal attention requires query length "
+                "to be less than or equal to key length."
             )
 
         if q.device != k.device or q.device != v.device:
@@ -377,12 +376,15 @@ class ScaledDotProductAttention(nn.Module):
 
         # Step 3: Apply causal mask
         if is_causal:
-            query_positions = (torch.arange(seq_k, device=q.device)
-                               + (seq_k - seq_q)
-                               )
+            query_positions = (
+                    torch.arange(seq_q, device=q.device)
+                    + (seq_k - seq_q)
+                )
+            
             key_positions = torch.arange(
-                            seq_k, device=q.device
-                        )
+                seq_k, device=q.device
+            )
+            
             causal_mask = (
                 key_positions.unsqueeze(0)
                 > query_positions.unsqueeze(1)

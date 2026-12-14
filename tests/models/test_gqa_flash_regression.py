@@ -4,6 +4,10 @@ import torch
 
 from src.models.gqa import GroupedQueryAttention
 
+cuda_required = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="CUDA is required for this test"
+)
 
 @pytest.fixture
 def gqa_modules():
@@ -29,7 +33,7 @@ def gqa_modules():
 
     return sdpa, triton
 
-
+@cuda_required
 def test_gqa_sdpa_forward_backward(gqa_modules):
 
     sdpa, _ = gqa_modules
@@ -52,7 +56,7 @@ def test_gqa_sdpa_forward_backward(gqa_modules):
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
 
-
+@cuda_required
 def test_gqa_triton_inference(gqa_modules):
 
     _, triton = gqa_modules
@@ -73,7 +77,7 @@ def test_gqa_triton_inference(gqa_modules):
     assert output.shape == x.shape
     assert torch.isfinite(output).all()
 
-
+@cuda_required
 def test_gqa_triton_rejects_training(gqa_modules):
 
     _, triton = gqa_modules
@@ -90,7 +94,7 @@ def test_gqa_triton_rejects_training(gqa_modules):
         with pytest.raises(RuntimeError, match="forward-only"):
             triton(x)
 
-
+@cuda_required
 def test_gqa_triton_requires_inference_mode(gqa_modules):
 
     _, triton = gqa_modules

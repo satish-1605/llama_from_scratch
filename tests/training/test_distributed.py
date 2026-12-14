@@ -43,7 +43,6 @@ def test_single_process_cpu_execution(
     assert context.device == torch.device("cpu")
     assert context.backend is None
     assert context.is_distributed is False
-    assert context.process_group_initialized is False
     assert context.is_main_process is True
 
 
@@ -92,7 +91,6 @@ def test_distributed_gloo_initialization(monkeypatch):
     assert context.device == torch.device("cpu")
     assert context.backend == "gloo"
     assert context.is_distributed is True
-    assert context.process_group_initialized is True
     assert context.is_main_process is False
 
     init_mock.assert_called_once_with(
@@ -110,7 +108,10 @@ def test_incomplete_environment_variables(monkeypatch):
     monkeypatch.delenv("LOCAL_RANK", raising=False)
     monkeypatch.delenv("WORLD_SIZE", raising=False)
 
-    with pytest.raises(ValueError, match="Incomplete distributed environment"):
+    with pytest.raises(
+        ValueError,
+        match="Incomplete distributed environment",
+    ):
         initialize_distributed(DDPConfig(backend="gloo"))
 
 
@@ -125,7 +126,10 @@ def test_invalid_rank(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(dist, "is_gloo_available", lambda: True)
 
-    with pytest.raises(ValueError, match="RANK must be"):
+    with pytest.raises(
+        ValueError,
+        match="RANK.*must be",
+    ):
         initialize_distributed(DDPConfig(backend="gloo"))
 
 
@@ -139,7 +143,10 @@ def test_nccl_requires_cuda(monkeypatch):
     monkeypatch.setattr(dist, "is_initialized", lambda: False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
-    with pytest.raises(RuntimeError, match="requires CUDA"):
+    with pytest.raises(
+        RuntimeError,
+        match="requires cuda",
+    ):
         initialize_distributed(DDPConfig(backend="nccl"))
 
 

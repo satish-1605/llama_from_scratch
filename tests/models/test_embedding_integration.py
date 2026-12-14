@@ -3,7 +3,7 @@
 import torch
 from datasets import load_from_disk
 
-from src.model.embeddings import TokenEmbedding, TiedLMHead
+from src.models.embeddings import TokenEmbedding, TiedLMHead
 
 def test_embedding_to_logits_integration():
     """Vefifying complete packed data, embedding and vocab logits flow """

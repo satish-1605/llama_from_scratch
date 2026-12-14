@@ -77,10 +77,15 @@ def initialize_distributed(config: DDPConfig)->DistributedContext:
         )
 
     # read torchrun env vars
-    missing_vars = [var for var in required_variables if var not in os.environ]
+    missing_vars = [
+    var for var in required_variables
+    if var not in os.environ]
+
     if missing_vars:
-        raise ValueError("Missing distributed environment variables"
-                         f"{missing_vars}")
+        raise ValueError(
+            f"Incomplete distributed environment. "
+            f"Missing variables: {missing_vars}"
+        )
 
     rank = int(os.environ['RANK'])
     local_rank = int(os.environ['LOCAL_RANK'])
@@ -92,7 +97,9 @@ def initialize_distributed(config: DDPConfig)->DistributedContext:
         raise ValueError("WORLD SIZE must be at least 1.")
 
     if rank < 0 or rank >= world_size:
-        raise ValueError("Invalid global rank")
+        raise ValueError(
+            f"RANK must be between 0 and {world_size - 1}, got {rank}."
+        )
 
     if local_rank < 0:
         raise ValueError("LOCAL_RANK cannot be negative.")

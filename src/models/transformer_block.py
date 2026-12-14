@@ -67,63 +67,79 @@ class TransformerBlock(nn.Module):
             feed_forward.__class__.__name__,
         )
 
-    def forward(self, x:torch.Tensor)-> torch.Tensor:
+    
+    def forward(
+        self,
+        x: torch.Tensor,
+        past_key_value: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor]
+    ]:
         """
-        Execute the Pre-Norm Transformer Block.
+        Execute Pre-Norm Transformer Block with optional KV cache.
 
         Args:
-            x: Input tensor of shape [B, T, d_model].
+            x: [B, T, d_model]
+            past_key_value: Layer-specific previous K/V.
+            use_cache: Whether to return updated cache.
 
         Returns:
-            Tensor of shape [B, T, d_model].
+            Normal mode:
+                [B, T, d_model]
+
+            Cache mode:
+                (hidden_states, present_key_value)
         """
+
         if not isinstance(x, torch.Tensor):
-            raise ValueError("Input x must be torch.Tensor")
+            raise TypeError("Input x must be a torch.Tensor.")
 
         if x.ndim != 3:
             raise ValueError(
-                "Expected input shape [B, T, d_model], "
-                f"but received {tuple(x.shape)}."
+                f"Expected input [B, T, D], got {tuple(x.shape)}."
             )
 
         if x.shape[-1] != self.d_model:
             raise ValueError(
-                f"Expected last dimension {self.d_model}, "
-                f"but received {x.shape[-1]}."
+                f"Expected hidden dimension {self.d_model}, "
+                f"got {x.shape[-1]}."
             )
 
-        # 1. Attention sublayer: Pre-Norm + Residual
-        attention_output = self.attention(self.norm1(x))
-        if not isinstance(attention_output, torch.Tensor):
-            raise TypeError("Attention module must return a tensor.")
+        # 1. Pre-Norm attention
+        attention_input = self.norm1(x)
+
+        if use_cache:
+            attention_output, present_key_value = self.attention(
+                attention_input,
+                past_key_value=past_key_value,
+                use_cache=True,
+            )
+        else:
+            attention_output = self.attention(attention_input)
+            present_key_value = None
 
         if attention_output.shape != x.shape:
             raise ValueError(
-                "Attention output shape must match input shape. "
-                f"Expected {tuple(x.shape)}, "
-                f"received {tuple(attention_output.shape)}."
+                "Attention output shape must match input shape."
             )
 
+        # 2. Attention residual
         x = x + attention_output
 
-        # 2. Feed Forward sublayer: Pre-Norm + Residual
+        # 3. Feed-forward
         ffn_output = self.feed_forward(self.norm2(x))
-        if not isinstance(ffn_output, torch.Tensor):
-            raise TypeError("Feedforward module must return a tensor.")
-        
+
         if ffn_output.shape != x.shape:
             raise ValueError(
-                "Feedforward output shape must match input shape. "
-                f"Expected {tuple(x.shape)}, "
-                f"received {tuple(ffn_output.shape)}."
+                "Feedforward output shape must match input shape."
             )
 
+        # 4. Feed-forward residual
         x = x + ffn_output
-        return x 
 
+        if use_cache:
+            return x, present_key_value
 
-
-
-
-
-
+        return x

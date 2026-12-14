@@ -1,18 +1,5 @@
 
-"""
-Run autoregressive inference using a trained LLaMA-style checkpoint.
-
-Example:
-    python -m scripts.generate --prompt "Once upon a time"
-
-Sampling:
-    python -m scripts.generate \
-        --prompt "Once upon a time" \
-        --do-sample \
-        --temperature 0.8 \
-        --top-k 50 \
-        --top-p 0.9
-"""
+"""CLI for LLaMA autoregressive generation with RoPE scaling."""
 
 import argparse
 from pathlib import Path
@@ -23,7 +10,6 @@ from loguru import logger
 from configs.model_config import ModelConfig
 from src.models.llama import Llamma
 from src.tokenizer.hf_tokenizer import HFTokenizer
-
 from src.generation.metrics import benchmark_generation
 
 
@@ -31,80 +17,69 @@ TOKENIZER_NAME = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 
 
 def parse_args():
-    """Parse command-line arguments."""
+    """Parse generation command-line arguments."""
 
     parser = argparse.ArgumentParser(
-        description="LLaMA-style autoregressive text generation."
+        description="LLaMA autoregressive text generation."
     )
 
     parser.add_argument(
         "--checkpoint",
         type=str,
         default="artifacts/checkpoints/best.pt",
-        help="Path to the trained model checkpoint.",
     )
 
     parser.add_argument(
         "--prompt",
         type=str,
         default="Once upon a time",
-        help="Input prompt.",
     )
 
     parser.add_argument(
         "--max-new-tokens",
         type=int,
         default=100,
-        help="Maximum number of tokens to generate.",
     )
 
     parser.add_argument(
         "--do-sample",
         action="store_true",
-        help="Enable sampling instead of greedy decoding.",
     )
 
     parser.add_argument(
         "--temperature",
         type=float,
         default=0.8,
-        help="Sampling temperature.",
     )
 
     parser.add_argument(
         "--top-k",
         type=int,
         default=None,
-        help="Optional Top-K filtering.",
     )
 
     parser.add_argument(
         "--top-p",
         type=float,
         default=None,
-        help="Optional Top-P filtering.",
     )
 
     parser.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Sampling seed.",
     )
 
     parser.add_argument(
         "--device",
         type=str,
         default=None,
-        help="Device: cuda or cpu. Defaults to CUDA when available.",
     )
 
     parser.add_argument(
         "--attention-backend",
-        type=str,
         choices=["sdpa", "triton_flash"],
         default=None,
-        help="Optional attention backend override.",
     )
 
     return parser.parse_args()
@@ -113,11 +88,12 @@ def parse_args():
 def load_model(
     checkpoint_path: str,
     device: torch.device,
-    attention_backend: str = None,
+    attention_backend: str | None = None,
 ):
     """
-    Initialize the model from checkpoint configuration
-    and load trained weights.
+    Load model configuration and trained weights.
+
+    YaRN settings are restored from the checkpoint configuration.
     """
 
     checkpoint_path = Path(checkpoint_path)
@@ -141,6 +117,10 @@ def load_model(
         )
 
     checkpoint_config = checkpoint.get("config", {})
+
+    if not isinstance(checkpoint_config, dict):
+        raise TypeError("Checkpoint config must be a dictionary.")
+
     model_config_dict = checkpoint_config.get("model_config")
 
     if model_config_dict is None:
@@ -164,27 +144,64 @@ def load_model(
     model.eval()
 
     logger.success(
-        "Model loaded | Step={} | Best Val Loss={:.6f} | Device={}",
+        "Model loaded | Step={} | Best Val Loss={} | Device={}",
         checkpoint.get("global_step", "N/A"),
-        checkpoint.get("best_val_loss", float("nan")),
+        checkpoint.get("best_val_loss", "N/A"),
         device,
     )
 
     logger.info(
-        "Attention backend: {}",
+        "Context={} | RoPE={} | Scaling factor={} | Backend={}",
+        model_config.max_seq_len,
+        getattr(model_config, "rope_scaling_type", "none"),
+        getattr(model_config, "rope_scaling_factor", 1.0),
         model_config.attention_backend,
     )
 
     return model, model_config
 
 
+def validate_generation_length(
+    prompt_length: int,
+    max_new_tokens: int,
+    max_context_length: int,
+) -> None:
+    """Validate requested generation against model context."""
+
+    if prompt_length <= 0:
+        raise ValueError("Prompt must contain at least one token.")
+
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens cannot be negative.")
+
+    if prompt_length > max_context_length:
+        raise ValueError(
+            f"Prompt length {prompt_length} exceeds model context "
+            f"{max_context_length}."
+        )
+
+    if prompt_length + max_new_tokens > max_context_length:
+        raise ValueError(
+            f"Requested total length "
+            f"{prompt_length + max_new_tokens} exceeds context "
+            f"{max_context_length}. Reduce max_new_tokens or use "
+            f"a model configured for a longer context."
+        )
+
+
 def main():
-    """Run text generation and report inference metrics."""
+    """Run generation and report inference metrics."""
 
     args = parse_args()
 
-    if args.max_new_tokens < 0:
-        raise ValueError("--max-new-tokens cannot be negative.")
+    if args.temperature <= 0:
+        raise ValueError("Temperature must be positive.")
+
+    if args.top_k is not None and args.top_k <= 0:
+        raise ValueError("top_k must be positive.")
+
+    if args.top_p is not None and not 0.0 < args.top_p <= 1.0:
+        raise ValueError("top_p must be in (0, 1].")
 
     if args.device is None:
         device = torch.device(
@@ -194,12 +211,12 @@ def main():
         device = torch.device(args.device)
 
     if device.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA was requested but is unavailable.")
+        raise RuntimeError("CUDA requested but unavailable.")
 
     logger.info("Inference device: {}", device)
 
     # --------------------------------------------------
-    # 1. Load trained model.
+    # 1. Load model
     # --------------------------------------------------
 
     model, model_config = load_model(
@@ -209,7 +226,7 @@ def main():
     )
 
     # --------------------------------------------------
-    # 2. Load tokenizer.
+    # 2. Load tokenizer
     # --------------------------------------------------
 
     tokenizer = HFTokenizer(
@@ -218,7 +235,7 @@ def main():
     )
 
     # --------------------------------------------------
-    # 3. Encode prompt.
+    # 3. Encode prompt
     # --------------------------------------------------
 
     prompt_token_ids = tokenizer.encode(
@@ -235,13 +252,24 @@ def main():
         device=device,
     )
 
+    prompt_length = input_ids.shape[-1]
+
+    validate_generation_length(
+        prompt_length=prompt_length,
+        max_new_tokens=args.max_new_tokens,
+        max_context_length=model_config.max_seq_len,
+    )
+
     logger.info(
-        "Prompt token count: {}",
-        input_ids.shape[-1],
+        "Prompt tokens={} | Requested new tokens={} | "
+        "Maximum context={}",
+        prompt_length,
+        args.max_new_tokens,
+        model_config.max_seq_len,
     )
 
     # --------------------------------------------------
-    # 4. Run inference benchmark.
+    # 4. Generation benchmark
     # --------------------------------------------------
 
     result = benchmark_generation(
@@ -260,7 +288,7 @@ def main():
     output_ids = result["output_ids"]
 
     # --------------------------------------------------
-    # 5. Decode generated output.
+    # 5. Decode output
     # --------------------------------------------------
 
     generated_text = tokenizer.decode(
@@ -268,7 +296,7 @@ def main():
         skip_special_tokens=True,
     )
 
-    generated_only_ids = output_ids[0, input_ids.shape[-1]:]
+    generated_only_ids = output_ids[0, prompt_length:]
 
     generated_only_text = tokenizer.decode(
         generated_only_ids.tolist(),
@@ -298,7 +326,7 @@ def main():
         if value is not None:
             print(f"{key}: {value}")
 
-    logger.success("Inference completed successfully.")
+    logger.success("Generation completed successfully.")
 
 
 if __name__ == "__main__":

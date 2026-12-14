@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from src.model.normalization import RMSNorm
+from src.models.normalization import RMSNorm
 
 
 def test_output_shape():

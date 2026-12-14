@@ -4,7 +4,7 @@
 import pytest
 import torch
 
-from src.model.loss import CausalLMLoss
+from src.models.loss import CausalLMLoss
 
 
 def test_loss_output_is_scalar():

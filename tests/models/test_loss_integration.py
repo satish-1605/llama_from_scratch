@@ -4,7 +4,7 @@
 import torch
 from datasets import load_from_disk
 
-from src.model.loss import CausalLMLoss
+from src.models.loss import CausalLMLoss
 
 
 def test_packed_dataset_to_causal_lm_loss():

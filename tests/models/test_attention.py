@@ -705,17 +705,6 @@ def test_invalid_head_dimension(sdpa):
         sdpa(q, k, v)
 
 
-def test_invalid_causal_sequence_lengths(sdpa):
-    """Reject unequal Q and K sequence lengths for causal attention."""
-
-    q = torch.randn(1, 4, 3, 8)
-    k = torch.randn(1, 2, 4, 8)
-    v = torch.randn(1, 2, 4, 8)
-
-    with pytest.raises(ValueError):
-        sdpa(q, k, v, is_causal=True)
-
-
 def test_invalid_tensor_dimension(sdpa):
     """Reject non-4D Q/K/V tensors."""
 
@@ -857,12 +846,14 @@ def test_mha_attention_integration():
 # 17. GQA + Scaled Dot-Product Attention
 # ---------------------------------------------------------
 
+
 def test_gqa_attention_integration():
     """
     Verify complete GQA pipeline:
 
         Input
           -> GQA Q/K/V projections
+          -> Rotary Positional Embeddings
           -> Scaled Dot-Product Attention
           -> Merge Query heads
           -> Output projection
@@ -877,12 +868,11 @@ def test_gqa_attention_integration():
         hidden_dim=hidden_dim,
         num_query_heads=6,
         num_kv_heads=2,
+        dropout=0.1,
+        attention_backend="sdpa",
     )
 
-    attention = ScaledDotProductAttention(dropout=0.1)
-
     gqa.train()
-    attention.train()
 
     x = torch.randn(
         batch_size,
@@ -891,30 +881,33 @@ def test_gqa_attention_integration():
         requires_grad=True,
     )
 
-    q, k, v = gqa(x)
-
-    assert q.shape == (2, 6, 5, 64)
-    assert k.shape == (2, 2, 5, 64)
-    assert v.shape == (2, 2, 5, 64)
-
-    context = attention(
-        q, k, v,
+    # Execute complete GQA pipeline.
+    output = gqa(
+        x,
         is_causal=True,
     )
 
-    assert context.shape == (2, 6, 5, 64)
-
-    # Reuse the existing GQA output projection method.
-    output = gqa.project_output(context)
-
+    # Verify final output shape.
     assert output.shape == (2, 5, 384)
 
+    # Verify output contains finite values.
+    assert torch.isfinite(output).all()
+
+    # Verify backward propagation.
     output.mean().backward()
 
     assert x.grad is not None
     assert torch.isfinite(x.grad).all()
 
+    # Verify projection gradients.
     assert gqa.q_proj.weight.grad is not None
     assert gqa.k_proj.weight.grad is not None
     assert gqa.v_proj.weight.grad is not None
     assert gqa.o_proj.weight.grad is not None
+
+    # Verify projection gradients are finite.
+    assert torch.isfinite(gqa.q_proj.weight.grad).all()
+    assert torch.isfinite(gqa.k_proj.weight.grad).all()
+    assert torch.isfinite(gqa.v_proj.weight.grad).all()
+    assert torch.isfinite(gqa.o_proj.weight.grad).all()
+

@@ -1,84 +1,87 @@
-from loguru import logger
+
+"""Grouped Query Attention with configurable RoPE scaling."""
+
 import torch
 import torch.nn as nn
 
+from loguru import logger
+
 from src.models.attention import ScaledDotProductAttention
-from src.models.rope import (RotaryEmbedding, apply_rotary_pos_emb)
+from src.models.rope import RotaryEmbedding
 
 from src.ops.flash_attention_triton import flash_attention_triton
 
+
 class GroupedQueryAttention(nn.Module):
     """
-    Implements GQA projections and tensor transformations.
+    Grouped Query Attention with Original RoPE, Linear PI and YaRN.
 
-    Multiple Query heads share a single Key and Value head.
+    Input:
+        [B, T, hidden_dim]
 
-    Args:
-        hidden_dim (int): Input and output hidden dimension.
-        num_query_heads (int): Number of Query heads.
-        num_kv_heads (int): Number of Key/Value heads.
+    Q:
+        [B, Hq, T, head_dim]
 
-    Attributes:
-        head_dim (int): Dimension of each attention head.
-        num_query_groups (int): Query heads per KV head.
-        kv_dim (int): Combined dimension of all KV heads.
+    K/V:
+        [B, Hkv, T, head_dim]
 
-    Expected input:
-        [batch_size, sequence_length, hidden_dim]
-
-    Query output:
-        [batch_size, num_query_heads, sequence_length, head_dim]
-
-    Key and Value output:
-        [batch_size, num_kv_heads, sequence_length, head_dim]
-
-    Grouped Query output:
-        [batch_size, num_kv_heads, num_query_groups,
-         sequence_length, head_dim]
+    KV cache:
+        (key, value)
     """
 
-    def __init__(self, hidden_dim:int, 
-                 num_query_heads:int, 
-                 num_kv_heads:int,
-                 dropout : float = 0.0,
-                 rope_base : float = 10000.0,
-                 attention_backend : str = "sdpa"
-                 )->None:
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_query_heads: int,
+        num_kv_heads: int,
+        dropout: float = 0.0,
+        rope_base: float = 10000.0,
+        attention_backend: str = "sdpa",
+        max_position_embeddings: int = 512,
+        rope_scaling_type: str = "none",
+        rope_scaling_factor: float = 1.0,
+        original_max_position_embeddings: int = 512,
+        yarn_beta_fast: float = 32.0,
+        yarn_beta_slow: float = 1.0,
+        yarn_attention_factor: float | None = None,
+    ) -> None:
+
         super().__init__()
 
+        # --------------------------------------------------
+        # Validation
+        # --------------------------------------------------
+
         if hidden_dim <= 0:
-            raise ValueError(
-                f"hidden_dim must be positive, got {hidden_dim}"
-            )
+            raise ValueError("hidden_dim must be positive.")
 
         if num_query_heads <= 0:
-            raise ValueError(
-                f"num_query_heads must be positive, "
-                f"got {num_query_heads}"
-            )
+            raise ValueError("num_query_heads must be positive.")
 
         if num_kv_heads <= 0:
-            raise ValueError(
-                f"num_kv_heads must be positive, got {num_kv_heads}"
-            )
+            raise ValueError("num_kv_heads must be positive.")
 
         if hidden_dim % num_query_heads != 0:
             raise ValueError(
-                f"hidden_dim ({hidden_dim}) must be divisible "
-                f"by num_query_heads ({num_query_heads})."
+                "hidden_dim must be divisible by num_query_heads."
             )
 
         if num_query_heads % num_kv_heads != 0:
             raise ValueError(
-                f"num_query_heads ({num_query_heads}) must be "
-                f"divisible by num_kv_heads ({num_kv_heads})."
+                "num_query_heads must be divisible by num_kv_heads."
             )
 
         if attention_backend not in ("sdpa", "triton_flash"):
             raise ValueError(
-                f"Unsupported attention backend: {attention_backend}. "
-                "Supported: sdpa, triton_flash."
+                f"Unsupported attention backend: {attention_backend}"
             )
+
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1).")
+
+        # --------------------------------------------------
+        # Architecture dimensions
+        # --------------------------------------------------
 
         self.hidden_dim = hidden_dim
         self.num_query_heads = num_query_heads
@@ -86,93 +89,124 @@ class GroupedQueryAttention(nn.Module):
 
         self.head_dim = hidden_dim // num_query_heads
 
-        self.num_query_groups = (num_query_heads // num_kv_heads)
+        self.num_query_groups = (
+            num_query_heads // num_kv_heads
+        )
 
         self.kv_dim = num_kv_heads * self.head_dim
 
         self.attention_backend = attention_backend
 
-        # query projection D -> Hq * Dh
-        self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        # --------------------------------------------------
+        # Projection layers
+        # --------------------------------------------------
 
-        # k and v  projection D -> Hkv * Dh
-        self.k_proj = nn.Linear(hidden_dim, self.kv_dim, bias=False)
-        self.v_proj = nn.Linear(hidden_dim, self.kv_dim, bias=False)
+        self.q_proj = nn.Linear(
+            hidden_dim,
+            hidden_dim,
+            bias=False,
+        )
 
-        # output proj D -> D
-        self.o_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.k_proj = nn.Linear(
+            hidden_dim,
+            self.kv_dim,
+            bias=False,
+        )
 
-        #rope 
+        self.v_proj = nn.Linear(
+            hidden_dim,
+            self.kv_dim,
+            bias=False,
+        )
+
+        self.o_proj = nn.Linear(
+            hidden_dim,
+            hidden_dim,
+            bias=False,
+        )
+
+        # --------------------------------------------------
+        # Configurable RoPE
+        # --------------------------------------------------
+
         self.rope = RotaryEmbedding(
             head_dim=self.head_dim,
-            base=rope_base
+            base=rope_base,
+            max_position_embeddings=max_position_embeddings,
+            scaling_type=rope_scaling_type,
+            scaling_factor=rope_scaling_factor,
+            original_max_position_embeddings=(
+                original_max_position_embeddings
+            ),
+            beta_fast=yarn_beta_fast,
+            beta_slow=yarn_beta_slow,
+            attention_factor=yarn_attention_factor,
         )
 
-        # attention
-        self.attention = ScaledDotProductAttention(dropout=dropout)
+        # --------------------------------------------------
+        # Attention
+        # --------------------------------------------------
+
+        self.attention = ScaledDotProductAttention(
+            dropout=dropout
+        )
 
         logger.info(
-        "Initialized GQA | hidden_dim={} | "
-        "query_heads={} | kv_heads={} | "
-        "head_dim={} | backend={}",
-        self.hidden_dim,
-        self.num_query_heads,
-        self.num_kv_heads,
-        self.head_dim,
-        self.attention_backend,
+            "Initialized GQA | hidden_dim={} | "
+            "query_heads={} | kv_heads={} | "
+            "head_dim={} | backend={} | RoPE={}",
+            hidden_dim,
+            num_query_heads,
+            num_kv_heads,
+            self.head_dim,
+            attention_backend,
+            rope_scaling_type,
         )
 
-    def split_query_heads(self, x:torch.Tensor)->torch.Tensor:
-        """
-        Split Query projection into multiple attention heads.
+    # ------------------------------------------------------
+    # Query head splitting
+    # ------------------------------------------------------
 
-        Input:
-            [B, T, D]
-
-        Output:
-            [B, Hq, T, Dh]
-        """
+    def split_query_heads(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Convert [B,T,D] into [B,Hq,T,Dh]."""
 
         if x.ndim != 3:
-            raise ValueError(f"Expected a 3D tensor [B, T, D], got {x.shape}")
+            raise ValueError("Expected a 3D tensor [B,T,D].")
 
         batch_size, seq_len, hidden_dim = x.shape
 
         if hidden_dim != self.hidden_dim:
-            raise ValueError(
-                f"Expected hidden dimension {self.hidden_dim}, "
-                f"got {hidden_dim}"
-            )
-        # [B, T, D] => [B, T, Hq, Dh]
-        x = x.reshape(batch_size, seq_len, self.num_query_heads, self.head_dim)
+            raise ValueError("Invalid hidden dimension.")
 
-        # [B, T, Hq, Dh] => [B, Hq, T, Dh]
-        x = x.transpose(1, 2)
+        x = x.reshape(
+            batch_size,
+            seq_len,
+            self.num_query_heads,
+            self.head_dim,
+        )
 
-        return x
+        return x.transpose(1, 2)
 
-    def split_kv_heads(self, x:torch.Tensor)-> torch.Tensor:
-        """
-        Split Key or Value projection into KV heads.
+    # ------------------------------------------------------
+    # KV head splitting
+    # ------------------------------------------------------
 
-        Input:
-            [B, T, Hkv * Dh]
-
-        Output:
-            [B, Hkv, T, Dh]
-        """
+    def split_kv_heads(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Convert [B,T,Hkv*Dh] into [B,Hkv,T,Dh]."""
 
         if x.ndim != 3:
-            raise ValueError(
-                f"Expected a 3D tensor [B, T, Dkv], got {x.shape}"
-            )
+            raise ValueError("Expected a 3D tensor [B,T,Dkv].")
 
         batch_size, seq_len, kv_dim = x.shape
 
         if kv_dim != self.kv_dim:
-            raise ValueError(
-                f"Expected KV dimension {self.kv_dim}, got {kv_dim}"
-            )
+            raise ValueError("Invalid KV dimension.")
 
         x = x.reshape(
             batch_size,
@@ -181,191 +215,298 @@ class GroupedQueryAttention(nn.Module):
             self.head_dim,
         )
 
-        x = x.transpose(1, 2)
+        return x.transpose(1, 2)
 
-        return x
+    # ------------------------------------------------------
+    # Query grouping
+    # ------------------------------------------------------
 
-    def group_query_heads(self, q:torch.Tensor)-> torch.Tensor:
-        """
-        Organize Query heads according to their shared KV heads.
-
-        Input:
-            [B, Hq, T, Dh]
-
-        Output:
-            [B, Hkv, G, T, Dh]
-
-        G represents the number of Query heads per KV head.
-
-        This is a logical reshape only. It does not modify values
-        or repeat Key/Value tensors.
-        """
+    def group_query_heads(
+        self,
+        q: torch.Tensor,
+    ) -> torch.Tensor:
+        """Organize Query heads by their corresponding KV groups."""
 
         if q.ndim != 4:
-            raise ValueError(
-                f"Expected a 4D tensor [B, Hq, T, Dh], got {q.shape}"
-            )
+            raise ValueError("Expected Q with four dimensions.")
 
         batch_size, num_heads, seq_len, head_dim = q.shape
 
         if num_heads != self.num_query_heads:
-            raise ValueError(
-                f"Expected {self.num_query_heads} Query heads, "
-                f"got {num_heads}"
-            )
+            raise ValueError("Invalid Query head count.")
 
         if head_dim != self.head_dim:
-            raise ValueError(
-                f"Expected head_dim {self.head_dim}, got {head_dim}"
-            )
+            raise ValueError("Invalid Query head dimension.")
 
-        q =q.reshape(batch_size, 
-                     self.num_kv_heads, 
-                     self.num_query_groups, 
-                     seq_len, 
-                     head_dim)
-        return q
+        return q.reshape(
+            batch_size,
+            self.num_kv_heads,
+            self.num_query_groups,
+            seq_len,
+            head_dim,
+        )
 
-    def merge_query_heads(self, x:torch.Tensor)->torch.Tensor:
-        """
-        Merge Query heads back into the hidden dimension.
+    # ------------------------------------------------------
+    # Merge Query heads
+    # ------------------------------------------------------
 
-        Input:
-            [B, Hq, T, Dh]
-
-        Output:
-            [B, T, D]
-        """
+    def merge_query_heads(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Convert [B,Hq,T,Dh] into [B,T,D]."""
 
         if x.ndim != 4:
-            raise ValueError(
-                f"Expected a 4D tensor [B, Hq, T, Dh], got {x.shape}"
-            )
+            raise ValueError("Expected a 4D attention output.")
 
         batch_size, num_heads, seq_len, head_dim = x.shape
 
         if num_heads != self.num_query_heads:
-            raise ValueError(
-                f"Expected {self.num_query_heads} Query heads, "
-                f"got {num_heads}"
-            )
+            raise ValueError("Invalid Query head count.")
 
         if head_dim != self.head_dim:
-            raise ValueError(
-                f"Expected head_dim {self.head_dim}, got {head_dim}"
-            )
+            raise ValueError("Invalid head dimension.")
 
-        x = x.transpose(1, 2).contiguous()
-        x = x.reshape(
-            batch_size,
-            seq_len,
-            self.hidden_dim,
+        return (
+            x.transpose(1, 2)
+            .contiguous()
+            .reshape(batch_size, seq_len, self.hidden_dim)
         )
-        return x
 
-    def project_output(self, x:torch.Tensor)->torch.Tensor:
-        """
-        Merge Query heads and apply the output projection.
+    # ------------------------------------------------------
+    # Output projection
+    # ------------------------------------------------------
 
-        This method expects the output of attention computation
-        to have shape [B, Hq, T, Dh].
-        """
+    def project_output(
+        self,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Merge attention heads and apply output projection."""
 
-        x = self.merge_query_heads(x)
+        return self.o_proj(
+            self.merge_query_heads(x)
+        )
 
-        x = self.o_proj(x)
-
-        return x
+    # ------------------------------------------------------
+    # Forward
+    # ------------------------------------------------------
 
     def forward(
         self,
         x: torch.Tensor,
         is_causal: bool = True,
-        position_offset : int = 0,
-    ) -> torch.Tensor:
+        position_offset: int | None = None,
+        past_key_value: tuple[
+            torch.Tensor, torch.Tensor
+        ] | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[
+        torch.Tensor,
+        tuple[torch.Tensor, torch.Tensor],
+    ]:
 
-        """
-        Execute Grouped Query Attention.
-
-        Supports:
-            - Existing PyTorch attention backend.
-            - Native GQA Triton FlashAttention forward backend.
-
-        Input:
-            x: [B, T, hidden_dim]
-
-        Output:
-            [B, T, hidden_dim]
-        """
         if not isinstance(x, torch.Tensor):
             raise TypeError("Input x must be a torch.Tensor.")
 
         if x.ndim != 3:
-            raise ValueError(
-                f"Expected input [B, T, D], got {x.shape}"
-            )
+            raise ValueError("Expected input [B,T,D].")
 
         if x.size(-1) != self.hidden_dim:
+            raise ValueError("Invalid hidden dimension.")
+
+        if x.size(0) == 0 or x.size(1) == 0:
+            raise ValueError("Batch and sequence dimensions must be positive.")
+
+        if not isinstance(use_cache, bool):
+            raise TypeError("use_cache must be a boolean.")
+
+        if not isinstance(is_causal, bool):
+            raise TypeError("is_causal must be a boolean.")
+
+        if past_key_value is not None and not use_cache:
             raise ValueError(
-                f"Expected hidden dimension {self.hidden_dim}, "
-                f"got {x.size(-1)}"
+                "use_cache=True is required with past_key_value."
             )
 
-        q = self.q_proj(x)
-        k = self.k_proj(x)
-        v = self.v_proj(x)
+        if use_cache and self.attention_backend != "sdpa":
+            raise RuntimeError(
+                "KV Cache currently supports SDPA only."
+            )
 
-        q = self.split_query_heads(q)
-        k = self.split_kv_heads(k)
-        v = self.split_kv_heads(v)
+        batch_size, seq_len, _ = x.shape
 
-        # Generate RoPE embeddings
+        # --------------------------------------------------
+        # 1. Validate previous cache
+        # --------------------------------------------------
+
+        past_length = 0
+
+        if past_key_value is not None:
+
+            if not isinstance(past_key_value, (tuple, list)):
+                raise TypeError("past_key_value must be a K/V pair.")
+
+            if len(past_key_value) != 2:
+                raise ValueError("Cache must contain K and V.")
+
+            past_key, past_value = past_key_value
+
+            expected_shape = (
+                batch_size,
+                self.num_kv_heads,
+            )
+
+            if past_key.ndim != 4 or past_value.ndim != 4:
+                raise ValueError("Cached K/V must be 4D tensors.")
+
+            if past_key.shape != past_value.shape:
+                raise ValueError("Cached K/V shapes must match.")
+
+            if past_key.shape[:2] != expected_shape:
+                raise ValueError("Invalid cached batch or KV head count.")
+
+            if past_key.shape[-1] != self.head_dim:
+                raise ValueError("Invalid cached head dimension.")
+
+            if past_key.device != x.device or past_value.device != x.device:
+                raise ValueError("Cached K/V must be on the input device.")
+
+            if past_key.dtype != x.dtype or past_value.dtype != x.dtype:
+                raise ValueError("Cached K/V dtype must match input dtype.")
+
+            past_length = past_key.shape[-2]
+
+        # --------------------------------------------------
+        # 2. Resolve position offset
+        # --------------------------------------------------
+
+        if position_offset is None:
+            position_offset = past_length
+
+        if not isinstance(position_offset, int) or isinstance(
+            position_offset, bool
+        ):
+            raise TypeError("position_offset must be an integer.")
+
+        if position_offset < 0:
+            raise ValueError("position_offset cannot be negative.")
+
+        # --------------------------------------------------
+        # 3. Q/K/V projections
+        # --------------------------------------------------
+
+        q = self.split_query_heads(self.q_proj(x))
+        k = self.split_kv_heads(self.k_proj(x))
+        v = self.split_kv_heads(self.v_proj(x))
+
+        # Q: [B,Hq,T,Dh]
+        # K: [B,Hkv,T,Dh]
+        # V: [B,Hkv,T,Dh]
+
+        # --------------------------------------------------
+        # 4. Apply RoPE to NEW Q and K only
+        # --------------------------------------------------
+
         cos, sin = self.rope(
-            seq_len = q.shape[-2],
-            device = q.device,
-            dtype = q.dtype,
-            position_offset = position_offset,
+            seq_len=seq_len,
+            device=q.device,
+            dtype=q.dtype,
+            position_offset=position_offset,
         )
-        #Apply RoPE to Q and K
-        q, k = apply_rotary_pos_emb(
-            q=q,
-            k=k, 
+
+        q= self.rope.apply_rotary_emb(
+            x= q,        
             cos=cos,
-            sin=sin
+            sin=sin,
         )
 
-        # Select attention backend
-        if self.attention_backend == "sdpa":
-            attention_output = self.attention(
-                q, k, v, is_causal=is_causal
-            )
-        elif self.attention_backend == "triton_flash":
-            if not is_causal:
-                raise ValueError(
-                "Triton FlashAttention currently supports "
-                "causal attention only."
-            )
-
-            if self.training:
-                raise RuntimeError(
-                    "Triton FlashAttention is forward-only. "
-                    "Use sdpa backend during training."
+        k= self.rope.apply_rotary_emb(
+                    x= k,            
+                    cos=cos,
+                    sin=sin,
                 )
 
-            if torch.is_grad_enabled():
+        # --------------------------------------------------
+        # 5. Append previous KV cache
+        # --------------------------------------------------
+
+        if past_key_value is not None:
+
+            k = torch.cat(
+                [past_key, k],
+                dim=-2,
+            )
+
+            v = torch.cat(
+                [past_value, v],
+                dim=-2,
+            )
+
+        present_key_value = (
+            (k, v) if use_cache else None
+        )
+
+        # --------------------------------------------------
+        # 6. Attention
+        # --------------------------------------------------       
+        
+        if self.attention_backend == "sdpa":
+
+            # Cached decoding:
+            # Attention module already supports offset-aware
+            # causal masking using seq_k - seq_q.
+
+            attention_output = self.attention(
+                q,
+                k,
+                v,
+                is_causal=is_causal,
+            )
+
+        elif self.attention_backend == "triton_flash":
+
+            if not is_causal:
+                raise ValueError(
+                    "Triton FlashAttention supports causal attention only."
+                )
+
+            if past_length > 0:
                 raise RuntimeError(
-                    "Triton FlashAttention requires gradients to be "
-                    "disabled. Use torch.inference_mode() or "
-                    "torch.no_grad()."
+                    "Triton FlashAttention does not support KV Cache."
+                )
+
+            if self.training or torch.is_grad_enabled():
+                raise RuntimeError(
+                    "Triton FlashAttention requires eval mode "
+                    "and gradients disabled."
                 )
 
             attention_output = flash_attention_triton(q, k, v)
+
 
         else:
             raise RuntimeError(
                 f"Invalid attention backend: {self.attention_backend}"
             )
 
-        # Merge heads + output projection
+        # --------------------------------------------------
+        # 7. Merge heads and output projection
+        # --------------------------------------------------
+
         output = self.project_output(attention_output)
+
+        logger.debug(
+            "GQA completed | Q={} | K={} | V={} | output={} | "
+            "past_length={} | cache={}",
+            tuple(q.shape),
+            tuple(k.shape),
+            tuple(v.shape),
+            tuple(output.shape),
+            past_length,
+            use_cache,
+        )
+
+        if use_cache:
+            return output, present_key_value
+
         return output
