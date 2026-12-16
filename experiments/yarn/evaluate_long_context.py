@@ -4,7 +4,7 @@
 import argparse
 import csv
 from pathlib import Path
-
+from datasets import load_from_disk
 import torch
 import torch.nn.functional as F
 from loguru import logger
@@ -61,114 +61,171 @@ def build_config(base_config, context_length, use_yarn):
     return ModelConfig(**config)
 
 
+
 def load_tokens(path):
-    """Load validation token IDs from a PyTorch artifact."""
+    """
+    Load packed validation data saved using Hugging Face datasets.
+
+    Expected columns:
+        input_ids
+        labels
+
+    Returns:
+        List of dictionaries containing input_ids and labels.
+    """
 
     path = Path(path)
 
-    if not path.is_file():
-        raise FileNotFoundError(path)
+    if not path.is_dir():
+        raise FileNotFoundError(
+            f"Validation dataset directory not found: {path}"
+        )
 
-    data = torch.load(
-        path,
-        map_location="cpu",
-        weights_only=False,
+    dataset = load_from_disk(str(path))
+
+    required_columns = {"input_ids", "labels"}
+
+    missing = required_columns - set(dataset.column_names)
+
+    if missing:
+        raise ValueError(
+            f"Validation dataset is missing columns: {missing}"
+        )
+
+    logger.info(
+        "Validation dataset loaded | Rows={} | Columns={}",
+        len(dataset),
+        dataset.column_names,
     )
 
-    if isinstance(data, dict):
-        if "input_ids" not in data:
-            raise KeyError(
-                "Dataset dictionary must contain input_ids."
-            )
-        data = data["input_ids"]
+    return dataset
 
-    if not isinstance(data, torch.Tensor):
-        raise TypeError(
-            "Validation data must be a torch.Tensor."
-        )
-
-    if data.dtype != torch.long:
-        raise TypeError(
-            "Validation token IDs must have dtype torch.long."
-        )
-
-    if data.ndim not in (1, 2):
-        raise ValueError(
-            "Expected token IDs with shape [N] or [B,T]."
-        )
-
-    return data.reshape(-1).contiguous()
 
 
 def evaluate_perplexity(
     model,
-    tokens,
+    dataset,
     context_length,
     device,
     max_windows=None,
 ):
     """
-    Evaluate next-token cross entropy.
+    Evaluate cross entropy and perplexity on packed validation data.
 
-    Each independent window predicts its following tokens.
-    The first token of each window is used as context.
+    Consecutive packed rows are concatenated into context windows.
+    Existing pre-shifted labels are preserved.
     """
 
     total_loss = 0.0
     total_tokens = 0
     num_windows = 0
 
-    # Each window requires at least two tokens.
-    usable_length = (
-        (tokens.numel() - 1) // context_length
-    ) * context_length
+    model.eval()
 
-    if usable_length < context_length:
-        raise ValueError(
-            f"Not enough validation tokens for context "
-            f"{context_length}. Need at least "
-            f"{context_length + 1} tokens."
+    input_buffer = []
+    label_buffer = []
+
+    def evaluate_window(input_ids, labels):
+        """Calculate summed loss and valid target count."""
+
+        input_ids = input_ids.unsqueeze(0).to(device)
+        labels = labels.unsqueeze(0).to(device)
+
+        if input_ids.shape != labels.shape:
+            raise ValueError(
+                "input_ids and labels must have identical shapes."
+            )
+
+        logits = model(input_ids)
+
+        valid_mask = labels != -100
+        valid_count = valid_mask.sum().item()
+
+        if valid_count == 0:
+            return 0.0, 0
+
+        loss_sum = F.cross_entropy(
+            logits.reshape(-1, model.vocab_size),
+            labels.reshape(-1),
+            ignore_index=-100,
+            reduction="sum",
         )
 
-    model.eval()
+        return loss_sum.item(), valid_count
 
     with torch.inference_mode():
 
-        for start in range(
-            0,
-            usable_length,
-            context_length,
-        ):
+        for row in dataset:
+
+            input_ids = torch.as_tensor(
+                row["input_ids"],
+                dtype=torch.long,
+            )
+
+            labels = torch.as_tensor(
+                row["labels"],
+                dtype=torch.long,
+            )
+
+            if input_ids.ndim != 1 or labels.ndim != 1:
+                raise ValueError(
+                    "Each packed dataset row must contain 1D token IDs."
+                )
+
+            if input_ids.shape != labels.shape:
+                raise ValueError(
+                    "input_ids and labels must have identical lengths."
+                )
+
+            input_buffer.append(input_ids)
+            label_buffer.append(labels)
+
+            buffered_length = sum(
+                tensor.numel() for tensor in input_buffer
+            )
+
+            while buffered_length >= context_length:
+
+                inputs = torch.cat(input_buffer)
+                targets = torch.cat(label_buffer)
+
+                window_inputs = inputs[:context_length]
+                window_labels = targets[:context_length]
+
+                loss, count = evaluate_window(
+                    window_inputs,
+                    window_labels,
+                )
+
+                total_loss += loss
+                total_tokens += count
+                num_windows += 1
+
+                input_buffer = [
+                    inputs[context_length:]
+                ] if inputs.numel() > context_length else []
+
+                label_buffer = [
+                    targets[context_length:]
+                ] if targets.numel() > context_length else []
+
+                buffered_length = sum(
+                    tensor.numel() for tensor in input_buffer
+                )
+
+                if max_windows is not None and num_windows >= max_windows:
+                    break
 
             if max_windows is not None and num_windows >= max_windows:
                 break
 
-            window = tokens[
-                start:start + context_length + 1
-            ]
-
-            if window.numel() != context_length + 1:
-                continue
-
-            input_ids = window[:-1].unsqueeze(0).to(device)
-            labels = window[1:].unsqueeze(0).to(device)
-
-            logits = model(input_ids)
-
-            loss_sum = F.cross_entropy(
-                logits.reshape(-1, model.vocab_size),
-                labels.reshape(-1),
-                reduction="sum",
-            )
-
-            total_loss += loss_sum.item()
-            total_tokens += labels.numel()
-            num_windows += 1
-
     if total_tokens == 0:
-        raise RuntimeError("No validation predictions evaluated.")
+        raise RuntimeError(
+            "No valid validation tokens evaluated."
+        )
 
     mean_loss = total_loss / total_tokens
+
     perplexity = torch.exp(
         torch.tensor(mean_loss, dtype=torch.float64)
     ).item()
@@ -180,6 +237,7 @@ def evaluate_perplexity(
         "cross_entropy": mean_loss,
         "perplexity": perplexity,
     }
+
 
 
 def main():
@@ -256,7 +314,7 @@ def main():
 
         metrics = evaluate_perplexity(
             model=model,
-            tokens=tokens,
+            dataset=tokens,
             context_length=context_length,
             device=device,
             max_windows=args.max_windows,

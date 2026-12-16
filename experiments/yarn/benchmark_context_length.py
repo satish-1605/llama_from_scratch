@@ -189,13 +189,16 @@ def main():
     state_dict = checkpoint["model_state_dict"]
 
     experiments = [
-        (512, False, 128, "Original RoPE"),
-        (512, False, 512, "Original RoPE"),
-        (2048, True, 128, "YaRN"),
-        (2048, True, 512, "YaRN"),
-        (2048, True, 1024, "YaRN"),
-        (2048, True, 2048, "YaRN"),
-    ]
+    # Original RoPE: total sequence must remain <= 512.
+    (512, False, 128, "Original RoPE"),
+    (512, False, 480, "Original RoPE"),
+
+    # YaRN: total sequence must remain <= 2048.
+    (2048, True, 128, "YaRN"),
+    (2048, True, 512, "YaRN"),
+    (2048, True, 1024, "YaRN"),
+    (2048, True, 2016, "YaRN"),
+]
 
     results = []
 

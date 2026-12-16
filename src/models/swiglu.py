@@ -1,30 +1,3 @@
-
-"""
-SwiGLU Feed-Forward Network implementation.
-
-This module implements the SwiGLU feed-forward network used in
-modern decoder-only Transformer architectures.
-
-SwiGLU combines:
-    1. Two parallel linear projections.
-    2. SiLU activation on the first projection.
-    3. Element-wise multiplication for gating.
-    4. A final linear projection back to d_model.
-
-Mathematical formulation:
-
-    gate = SiLU(W1(x))
-    value = W3(x)
-    hidden = gate * value
-    output = W2(hidden)
-
-Input shape:
-    [batch_size, sequence_length, d_model]
-
-Output shape:
-    [batch_size, sequence_length, d_model]
-"""
-
 import logging
 
 import torch
