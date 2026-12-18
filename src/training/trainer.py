@@ -54,6 +54,7 @@ class Trainer:
         device: Union[str, torch.device] = "cpu",
         checkpoint_dir: str = "artifacts/checkpoints",
         distributed_context: Optional[DistributedContext] = None,
+        save_checkpoints: bool = True,
     ) -> None:
 
         if not isinstance(model, nn.Module):
@@ -90,6 +91,7 @@ class Trainer:
 
         if config.max_grad_norm <= 0:
             raise ValueError("max_grad_norm must be positive.")
+        
 
         self.model = model
         self.optimizer = optimizer
@@ -162,6 +164,11 @@ class Trainer:
                 parents=True,
                 exist_ok=True,
             )
+
+        if not isinstance(save_checkpoints, bool):
+            raise TypeError("save_checkpoints must be a boolean.")
+
+        self.save_checkpoints = save_checkpoints
 
         logger.info(
             "Trainer initialized | Rank={} | World Size={} | "
@@ -251,6 +258,11 @@ class Trainer:
 
     def _save_checkpoint(self, filename: str) -> None:
         """Save checkpoint on global rank zero only."""
+        if not self.save_checkpoints:
+            return
+
+        if not self.is_main_process:
+            return
 
         if not self.is_main_process:
             return
@@ -612,8 +624,9 @@ class Trainer:
             self._synchronize_processes()
 
         # Final latest checkpoint.
-        self._save_checkpoint("latest.pt")
-        self._synchronize_processes()
+        if self.save_checkpoints:
+            self._save_checkpoint("latest.pt")
+            self._synchronize_processes()
 
         if self.is_main_process:
             logger.success(

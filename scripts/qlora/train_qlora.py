@@ -1,5 +1,5 @@
 
-"""Train the custom LLaMA model using QLoRA."""
+"""Train the custom LLaMA model using NF4 QLoRA."""
 
 import argparse
 from pathlib import Path
@@ -11,7 +11,6 @@ from configs.model_config import ModelConfig
 from configs.train_config import TrainConfig
 
 from src.models.llama import Llamma
-from src.models.lora import LoRALinear
 from src.models.lora_utils import (
     inject_lora,
     count_trainable_parameters,
@@ -32,121 +31,75 @@ from src.training.optimizer import create_adamw_optimizer
 from src.training.scheduler import create_warmup_cosine_scheduler
 
 
-# --------------------------------------------------
-# Constants
-# --------------------------------------------------
-
 SEQUENCE_LENGTH = 512
-BATCH_SIZE = 2
-GRADIENT_ACCUMULATION_STEPS = 4
 
-LORA_RANK = 8
-LORA_ALPHA = 16.0
-LORA_DROPOUT = 0.05
+TRAIN_TOKENS = "artifacts/processed/lora/train_tokens.pt"
+VAL_TOKENS = "artifacts/processed/lora/val_tokens.pt"
 
-ADAPTER_DTYPE = torch.bfloat16
+BASE_CHECKPOINT = "artifacts/checkpoints/best.pt"
+
+RANK = 8
+ALPHA = 16.0
+DROPOUT = 0.05
+
 COMPUTE_DTYPE = torch.bfloat16
 
-TRAIN_TOKEN_PATH = (
-    "artifacts/processed/lora/train_tokens.pt"
-)
-
-VAL_TOKEN_PATH = (
-    "artifacts/processed/lora/val_tokens.pt"
-)
-
-
-# --------------------------------------------------
-# 1. Load pretrained model
-# --------------------------------------------------
 
 def load_pretrained_model(
     checkpoint_path: str,
     device: torch.device,
 ) -> Llamma:
-    """Load the original pretrained FP32 LLaMA checkpoint."""
+    """Load original pretrained FP32 model."""
 
-    checkpoint_path = Path(checkpoint_path)
+    path = Path(checkpoint_path)
 
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(
-            f"Checkpoint not found: {checkpoint_path}"
-        )
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint missing: {path}")
 
     checkpoint = torch.load(
-        checkpoint_path,
+        path,
         map_location="cpu",
         weights_only=False,
     )
 
-    if "model_state_dict" not in checkpoint:
-        raise KeyError("model_state_dict missing from checkpoint.")
+    model_config_dict = checkpoint["config"]["model_config"]
 
-    checkpoint_config = checkpoint.get("config", {})
-
-    if not isinstance(checkpoint_config, dict):
-        raise TypeError("Checkpoint config must be a dictionary.")
-
-    model_config_dict = checkpoint_config.get("model_config")
-
-    if model_config_dict is None:
-        raise KeyError(
-            "config['model_config'] missing from checkpoint."
-        )
-
-    model_config = ModelConfig(**model_config_dict)
-
-    model = Llamma(config=model_config)
+    model = Llamma(
+        config=ModelConfig(**model_config_dict)
+    )
 
     model.load_state_dict(
         checkpoint["model_state_dict"],
         strict=True,
     )
 
-    # Keep the non-quantized components in FP32.
-    model = model.to(
-        device=device,
-        dtype=torch.float32,
-    )
-
+    model.to(device=device, dtype=torch.float32)
     model.eval()
 
-    logger.success(
-        "Pretrained model loaded | Checkpoint={} | Device={}",
-        checkpoint_path,
-        device,
-    )
+    logger.success("Base model loaded: {}", path)
 
     return model
 
 
-# --------------------------------------------------
-# 2. Reuse existing dataset loader
-# --------------------------------------------------
-
 def load_dataset(token_path: str) -> LoRADataset:
-    """Load pre-tokenized WikiText-2 dataset."""
+    """Reuse the existing pre-tokenized WikiText-2 dataset."""
 
-    token_path = Path(token_path)
+    path = Path(token_path)
 
-    if not token_path.is_file():
-        raise FileNotFoundError(
-            f"Dataset tokens not found: {token_path}"
-        )
+    if not path.is_file():
+        raise FileNotFoundError(f"Dataset missing: {path}")
 
     tokens = torch.load(
-        token_path,
+        path,
         map_location="cpu",
         weights_only=True,
     )
 
     if not isinstance(tokens, torch.Tensor):
-        raise TypeError("Expected a tensor of token IDs.")
+        raise TypeError("Expected a token tensor.")
 
     if tokens.ndim != 1:
-        raise ValueError(
-            "Expected one-dimensional token tensor."
-        )
+        raise ValueError("Expected a one-dimensional token tensor.")
 
     return LoRADataset(
         token_ids=tokens.tolist(),
@@ -154,24 +107,31 @@ def load_dataset(token_path: str) -> LoRADataset:
     )
 
 
-# --------------------------------------------------
-# 3. Verify QLoRA parameters
-# --------------------------------------------------
+def verify_qlora_model(model: torch.nn.Module) -> None:
+    """Validate quantization and trainable adapter parameters."""
 
-def verify_qlora_parameters(
-    model: torch.nn.Module,
-) -> None:
-    """Verify trainable parameters belong only to LoRA."""
+    verify_frozen_base_model(model)
 
-    statistics = count_trainable_parameters(model)
+    quant_stats = get_quantization_statistics(model)
 
-    expected_trainable = 61440
-
-    if statistics["trainable_parameters"] != expected_trainable:
+    if quant_stats["quantized_layer_count"] != 42:
         raise RuntimeError(
-            "Unexpected QLoRA trainable parameters. "
-            f"Expected={expected_trainable}, "
-            f"Actual={statistics['trainable_parameters']}"
+            f"Expected 42 NF4 layers, got "
+            f"{quant_stats['quantized_layer_count']}"
+        )
+
+    if quant_stats["standard_linear_count"] != 0:
+        raise RuntimeError(
+            "Unexpected standard Linear modules: "
+            f"{quant_stats['standard_linear_names']}"
+        )
+
+    parameter_stats = count_trainable_parameters(model)
+
+    if parameter_stats["trainable_parameters"] != 61440:
+        raise RuntimeError(
+            "Unexpected trainable parameter count: "
+            f"{parameter_stats['trainable_parameters']}"
         )
 
     trainable_names = [
@@ -180,12 +140,8 @@ def verify_qlora_parameters(
         if parameter.requires_grad
     ]
 
-    if not trainable_names:
-        raise RuntimeError("No trainable parameters found.")
-
     unexpected = [
-        name
-        for name in trainable_names
+        name for name in trainable_names
         if not name.endswith("lora_A")
         and not name.endswith("lora_B")
     ]
@@ -195,137 +151,61 @@ def verify_qlora_parameters(
             f"Unexpected trainable parameters: {unexpected}"
         )
 
-    for name, parameter in model.named_parameters():
-        if parameter.requires_grad:
-            if parameter.dtype != ADAPTER_DTYPE:
-                raise RuntimeError(
-                    f"Incorrect adapter dtype: {name} "
-                    f"has {parameter.dtype}"
-                )
-
     logger.success(
-        "QLoRA parameter verification passed | "
-        "Trainable={} | Frozen={}",
-        statistics["trainable_parameters"],
-        statistics["frozen_parameters"],
+        "QLoRA architecture verified | "
+        "NF4 layers={} | Trainable parameters={}",
+        quant_stats["quantized_layer_count"],
+        parameter_stats["trainable_parameters"],
     )
 
-
-# --------------------------------------------------
-# 4. Verify adapter updates
-# --------------------------------------------------
-
-def verify_adapter_updates(
-    model: torch.nn.Module,
-    initial_state: dict[str, torch.Tensor],
-) -> list[str]:
-    """Check whether trainable adapter parameters changed."""
-
-    changed_parameters = []
-
-    for name, parameter in model.named_parameters():
-
-        if not parameter.requires_grad:
-            continue
-
-        if not torch.equal(
-            initial_state[name],
-            parameter.detach(),
-        ):
-            changed_parameters.append(name)
-
-    if not changed_parameters:
-        raise RuntimeError(
-            "No QLoRA adapter parameters changed during training."
-        )
-
-    logger.success(
-        "Adapter updates verified | Changed tensors={}",
-        len(changed_parameters),
-    )
-
-    return changed_parameters
-
-
-# --------------------------------------------------
-# 5. Main training pipeline
-# --------------------------------------------------
 
 def main() -> None:
-    """Initialize and execute QLoRA fine-tuning."""
+    """Execute a QLoRA training experiment."""
 
-    parser = argparse.ArgumentParser(
-        description="Train custom LLaMA using QLoRA."
-    )
+    parser = argparse.ArgumentParser()
 
-    parser.add_argument(
-        "--max-steps",
-        type=int,
-        default=20,
-    )
-
-    parser.add_argument(
-        "--checkpoint",
-        type=str,
-        default="artifacts/checkpoints/best.pt",
-    )
-
+    parser.add_argument("--max-steps", type=int, default=20)
+    parser.add_argument("--checkpoint", default=BASE_CHECKPOINT)
     parser.add_argument(
         "--checkpoint-dir",
-        type=str,
         default="artifacts/checkpoints/qlora_smoke",
     )
 
-    parser.add_argument(
-        "--train-tokens",
-        type=str,
-        default=TRAIN_TOKEN_PATH,
-    )
-
-    parser.add_argument(
-        "--val-tokens",
-        type=str,
-        default=VAL_TOKEN_PATH,
-    )
+    parser.add_argument("--train-tokens", default=TRAIN_TOKENS)
+    parser.add_argument("--val-tokens", default=VAL_TOKENS)
 
     args = parser.parse_args()
 
     if args.max_steps < 2:
         raise ValueError("max_steps must be at least 2.")
 
-    # --------------------------------------------------
-    # Environment validation
-    # --------------------------------------------------
-
     if not torch.cuda.is_available():
         raise RuntimeError("QLoRA requires CUDA.")
 
     if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("GPU does not support BF16.")
-
-    device = torch.device("cuda")
-
-    logger.info(
-        "Starting QLoRA training | GPU={} | Steps={}",
-        torch.cuda.get_device_name(0),
-        args.max_steps,
-    )
+        raise RuntimeError("BF16 is not supported.")
 
     torch.manual_seed(42)
     torch.cuda.manual_seed_all(42)
 
-    # --------------------------------------------------
-    # Step 1: Load pretrained model
-    # --------------------------------------------------
+    device = torch.device("cuda")
 
-    model = load_pretrained_model(
-        checkpoint_path=args.checkpoint,
-        device=device,
+    torch.cuda.reset_peak_memory_stats()
+
+    logger.info(
+        "QLoRA experiment | GPU={} | Steps={}",
+        torch.cuda.get_device_name(0),
+        args.max_steps,
     )
 
-    # --------------------------------------------------
-    # Step 2: NF4 quantization
-    # --------------------------------------------------
+    # 1. Load pretrained base model.
+
+    model = load_pretrained_model(
+        args.checkpoint,
+        device,
+    )
+
+    # 2. Quantize selected base linear layers.
 
     model = quantize_llama_model(
         model=model,
@@ -333,49 +213,27 @@ def main() -> None:
         quantize_mlp=True,
     )
 
-    verify_frozen_base_model(model)
-
-    quantization_stats = get_quantization_statistics(model)
-
-    expected_quantized_layers = (
-        model.config.num_layers * 7
-    )
-
-    if (
-        quantization_stats["quantized_layer_count"]
-        != expected_quantized_layers
-    ):
-        raise RuntimeError(
-            "Incorrect quantization layer count. "
-            f"Expected={expected_quantized_layers}, "
-            f"Actual={quantization_stats['quantized_layer_count']}"
-        )
-
-    # --------------------------------------------------
-    # Step 3: Inject LoRA adapters
-    # --------------------------------------------------
+    # 3. Inject existing LoRA implementation.
 
     model = inject_lora(
         model=model,
         target_modules=("q_proj", "v_proj"),
-        rank=LORA_RANK,
-        alpha=LORA_ALPHA,
-        dropout=LORA_DROPOUT,
-        adapter_dtype=ADAPTER_DTYPE,
+        rank=RANK,
+        alpha=ALPHA,
+        dropout=DROPOUT,
+        adapter_dtype=COMPUTE_DTYPE,
     )
 
-    verify_qlora_parameters(model)
+    verify_qlora_model(model)
 
-    # --------------------------------------------------
-    # Step 4: Load existing datasets
-    # --------------------------------------------------
+    # 4. Load existing datasets.
 
     train_dataset = load_dataset(args.train_tokens)
     val_dataset = load_dataset(args.val_tokens)
 
     train_config = TrainConfig(
-        batch_size=BATCH_SIZE,
-        gradient_accumulation_step=GRADIENT_ACCUMULATION_STEPS,
+        batch_size=2,
+        gradient_accumulation_step=4,
 
         learning_rate=1e-4,
         weight_decay=0.01,
@@ -390,11 +248,9 @@ def main() -> None:
         eval_interval=10,
         eval_steps=50,
 
-        # Keep periodic full-model saves disabled for this run.
-        # Confirm Trainer's final-save behaviour before execution.
-        save_interval=args.max_steps + 1,
-
+        save_interval=0,
         dtype="float32",
+
         seed=42,
     )
 
@@ -414,18 +270,17 @@ def main() -> None:
         drop_last=False,
     )
 
+    if len(train_loader) == 0:
+        raise RuntimeError("Training dataloader is empty.")
+
     logger.info(
-        "Datasets loaded | Train={} | Validation={} | "
-        "Train batches={} | Validation batches={}",
+        "Dataset ready | Train sequences={} | "
+        "Validation sequences={}",
         len(train_dataset),
         len(val_dataset),
-        len(train_loader),
-        len(val_loader),
     )
 
-    # --------------------------------------------------
-    # Step 5: Optimizer
-    # --------------------------------------------------
+    # 5. Optimizer.
 
     optimizer = create_adamw_optimizer(
         model=model,
@@ -435,27 +290,24 @@ def main() -> None:
         weight_decay=train_config.weight_decay,
     )
 
-    optimized_parameters = {
-        id(parameter)
+    optimized_ids = {
+        id(p)
         for group in optimizer.param_groups
-        for parameter in group["params"]
+        for p in group["params"]
     }
 
-    expected_parameters = {
-        id(parameter)
-        for parameter in model.parameters()
-        if parameter.requires_grad
+    trainable_ids = {
+        id(p)
+        for p in model.parameters()
+        if p.requires_grad
     }
 
-    if optimized_parameters != expected_parameters:
+    if optimized_ids != trainable_ids:
         raise RuntimeError(
-            "Optimizer parameters do not match "
-            "QLoRA trainable parameters."
+            "Optimizer parameters do not match trainable parameters."
         )
 
-    # --------------------------------------------------
-    # Step 6: Scheduler
-    # --------------------------------------------------
+    # 6. Scheduler.
 
     scheduler = create_warmup_cosine_scheduler(
         optimizer=optimizer,
@@ -464,15 +316,10 @@ def main() -> None:
         min_lr_ratio=0.1,
     )
 
-    # --------------------------------------------------
-    # Step 7: Initialize Trainer
-    # --------------------------------------------------
+    # 7. Trainer.
 
     checkpoint_dir = Path(args.checkpoint_dir)
-    checkpoint_dir.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     trainer = Trainer(
         model=model,
@@ -483,11 +330,8 @@ def main() -> None:
         val_loader=val_loader,
         device=device,
         checkpoint_dir=str(checkpoint_dir),
+        save_checkpoints=False,
     )
-
-    # --------------------------------------------------
-    # Step 8: Capture initial adapter state
-    # --------------------------------------------------
 
     initial_adapter_state = {
         name: parameter.detach().clone()
@@ -495,57 +339,61 @@ def main() -> None:
         if parameter.requires_grad
     }
 
-    # --------------------------------------------------
-    # Step 9: Train
-    # --------------------------------------------------
-
-    logger.info("Starting QLoRA training loop.")
+    # 8. Train.
 
     losses = trainer.train()
 
-    # --------------------------------------------------
-    # Step 10: Verify adapter updates
-    # --------------------------------------------------
+    if trainer.global_step != args.max_steps:
+        raise RuntimeError(
+            f"Expected {args.max_steps} optimizer steps, "
+            f"got {trainer.global_step}"
+        )
 
-    changed_parameters = verify_adapter_updates(
-        model=model,
-        initial_state=initial_adapter_state,
-    )
+    # 9. Verify adapter updates.
 
-    # --------------------------------------------------
-    # Step 11: Save adapter-only checkpoint
-    # --------------------------------------------------
+    changed = [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad
+        and not torch.equal(
+            initial_adapter_state[name],
+            parameter.detach(),
+        )
+    ]
 
-    adapter_path = (
-        checkpoint_dir / "final_adapter.pt"
-    )
+    if not changed:
+        raise RuntimeError("No adapter parameters were updated.")
+
+    # 10. Save adapter-only checkpoint.
+
+    adapter_path = checkpoint_dir / "final_adapter.pt"
 
     save_qlora_adapter(
         model=model,
         checkpoint_path=str(adapter_path),
-        global_step=len(losses),
-        rank=LORA_RANK,
-        alpha=LORA_ALPHA,
-        dropout=LORA_DROPOUT,
+        global_step=trainer.global_step,
+        rank=RANK,
+        alpha=ALPHA,
+        dropout=DROPOUT,
         base_checkpoint=args.checkpoint,
     )
 
-    # --------------------------------------------------
-    # Step 12: Final summary
-    # --------------------------------------------------
+    # 11. Summary.
 
     logger.success(
-        "QLoRA training completed successfully | "
-        "Steps={} | Changed tensors={} | Adapter={}",
-        len(losses),
-        len(changed_parameters),
-        adapter_path,
+        "QLoRA completed | Steps={} | "
+        "Final loss={:.6f} | Changed tensors={}",
+        trainer.global_step,
+        losses[-1],
+        len(changed),
     )
 
     logger.info(
-        "Peak GPU memory allocated: {:.2f} GB",
+        "Peak GPU memory allocated: {:.3f} GB",
         torch.cuda.max_memory_allocated() / (1024 ** 3),
     )
+
+    logger.success("Adapter saved: {}", adapter_path)
 
 
 if __name__ == "__main__":

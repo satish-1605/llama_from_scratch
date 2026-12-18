@@ -31,10 +31,13 @@ def model():
     )
 
 
+
 def test_model_quantization(model):
+
     quantize_llama_model(
         model,
         compute_dtype=torch.bfloat16,
+        quantize_mlp=True,
     )
 
     statistics = get_quantization_statistics(model)
@@ -43,7 +46,14 @@ def test_model_quantization(model):
 
     assert statistics["standard_linear_count"] == 0
 
+    assert statistics["quantized_weight_elements"] == 4718592
+
+    assert len(statistics["quantized_layer_names"]) == 42
+
+    assert len(statistics["standard_linear_names"]) == 0
+
     verify_frozen_base_model(model)
+
 
 
 def test_attention_projection_quantization(model):

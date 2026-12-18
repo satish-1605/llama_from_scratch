@@ -192,38 +192,49 @@ def quantize_llama_model(
     return model
 
 
+
 def get_quantization_statistics(
     model: nn.Module,
-) -> dict[str, Any]:
-    """Collect quantized and standard linear layer statistics."""
+) -> dict:
+    """Return accurate NF4 and standard Linear statistics."""
 
-    quantized_layers = [
-        (name, module)
-        for name, module in model.named_modules()
-        if isinstance(module, bnb.nn.Linear4bit)
-    ]
+    import bitsandbytes as bnb
 
-    standard_layers = [
-        (name, module)
-        for name, module in model.named_modules()
-        if isinstance(module, nn.Linear)
-    ]
+    if not isinstance(model, nn.Module):
+        raise TypeError("model must be an nn.Module.")
 
-    quantized_parameters = sum(
-        module.weight.numel()
-        for _, module in quantized_layers
-    )
+    quantized_layers = []
+    standard_linear_layers = []
+
+    quantized_weight_elements = 0
+
+    for name, module in model.named_modules():
+
+        if isinstance(module, bnb.nn.Linear4bit):
+            quantized_layers.append(name)
+
+            quantized_weight_elements += (
+                module.in_features * module.out_features
+            )
+
+        elif isinstance(module, nn.Linear):
+            standard_linear_layers.append(name)
 
     statistics = {
         "quantized_layer_count": len(quantized_layers),
-        "standard_linear_count": len(standard_layers),
-        "quantized_weight_elements": quantized_parameters,
-        "quantized_layer_names": [
-            name for name, _ in quantized_layers
-        ],
+        "standard_linear_count": len(standard_linear_layers),
+        "quantized_weight_elements": quantized_weight_elements,
+        "quantized_layer_names": quantized_layers,
+        "standard_linear_names": standard_linear_layers,
     }
 
-    logger.info("Quantization statistics: {}", statistics)
+    logger.info(
+        "Quantization statistics | NF4={} | Standard Linear={} | "
+        "Quantized elements={}",
+        statistics["quantized_layer_count"],
+        statistics["standard_linear_count"],
+        statistics["quantized_weight_elements"],
+    )
 
     return statistics
 
