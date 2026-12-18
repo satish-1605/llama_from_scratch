@@ -11,4 +11,5 @@ safetensors
 loguru
 pytest
 triton
+bitsandbytes==0.49.0
 #triton-windows<3.9

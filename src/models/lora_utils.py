@@ -4,18 +4,20 @@ from typing import Any
 import torch.nn as nn
 from loguru import logger
 import torch
-
+import bitsandbytes as bnb
 from src.models.lora import LoRALinear
 
 def inject_lora(
-    model:nn.Module,
-    target_modules : tuple[str, ...] = ("q_proj", "v_proj"),
-    rank : int = 8,
-    alpha : float = 16.0,
-    dropout : float = 0.05
-    )-> nn.Module:
+    model: nn.Module,
+    target_modules: tuple[str, ...] = ("q_proj", "v_proj"),
+    rank: int = 8,
+    alpha: float = 16.0,
+    dropout: float = 0.05,
+    adapter_dtype: torch.dtype = torch.bfloat16,
+    ) -> nn.Module:
 
-    """Inject LoRA adapters into selected attention projections.
+    """
+    Inject LoRA into selected standard or NF4 projections.
 
     All existing model parameters are frozen before LoRA
     adapters are introduced.
@@ -37,130 +39,120 @@ def inject_lora(
     """
 
     if not isinstance(model, nn.Module):
-        raise TypeError("model must be an nn.Module.")
+        raise TypeError("model must be nn.Module.")
 
     if not target_modules:
         raise ValueError("target_modules cannot be empty.")
 
     if len(set(target_modules)) != len(target_modules):
-        raise ValueError("target_modules must not contain duplicates.")
+        raise ValueError("Duplicate target modules are not allowed.")
 
-    if not all(
-        isinstance(name, str) and name.strip()
-        for name in target_modules
-    ):
-        raise ValueError("target_modules must contain valid names.")
+    if not hasattr(model, "layers"):
+        raise AttributeError("Model must expose model.layers.")
 
-    if any(not hasattr(model, "layers") for _ in [0]):
-        raise ValueError(
-            "Model must expose Transformer layers through model.layers."
-        )
-
-    if not isinstance(model.layers, (nn.ModuleList, nn.Sequential)):
-        raise TypeError(
-            "model.layers must be an nn.ModuleList or nn.Sequential."
-        )
-
-    if len(model.layers) == 0:
-        raise ValueError("Model must contain at least one Transformer layer.")
-
-    # Prevent accidental double injection.
-    existing_adapters = [
-        name 
+    existing = [
+        name
         for name, module in model.named_modules()
         if isinstance(module, LoRALinear)
     ]
 
-    if existing_adapters:
+    if existing:
         raise RuntimeError(
-            f"LoRA adapters already exist: {existing_adapters}"
+            f"LoRA already injected: {existing}"
         )
 
-    # Validate all requested targets before modifying the model.
+    # Validate targets before modifying the model.
     replacements = []
 
-    for layer_idx, layer in enumerate(model.layers):
-        if not hasattr(layer, "attention"):
+    for layer_idx, block in enumerate(model.layers):
+
+        if not hasattr(block, "attention"):
             raise AttributeError(
-                f"Layer {layer_idx} does not contain an attention module."
+                f"Layer {layer_idx} missing attention."
             )
 
-        attention = layer.attention
-
         for target_name in target_modules:
-            if not hasattr(attention, target_name):
-                raise AttributeError(
-                    f"Layer {layer_idx} attention does not contain "
-                    f"'{target_name}'."
+
+            base_layer = getattr(
+                block.attention,
+                target_name,
+                None,
+            )
+
+            if not isinstance(
+                base_layer,
+                (nn.Linear, bnb.nn.Linear4bit),
+            ):
+                raise TypeError(
+                    f"Unsupported layer at "
+                    f"layers.{layer_idx}.attention.{target_name}."
                 )
 
-            base_layer = getattr(attention, target_name)
-
-            if not isinstance(base_layer, nn.Linear):
-                raise TypeError(
-                    f"Layer {layer_idx}.{target_name} must be nn.Linear."
+            if base_layer.weight.device.type != "cuda":
+                raise RuntimeError(
+                    "QLoRA injection requires CUDA-resident "
+                    "base layers."
                 )
 
             replacements.append(
-                (layer_idx, target_name, base_layer)
+                (block.attention, target_name, base_layer)
             )
 
-    # Freeze the complete pretrained model.
+    if not replacements:
+        raise RuntimeError("No LoRA target layers found.")
+
+    # Freeze the complete base model.
     for parameter in model.parameters():
         parameter.requires_grad = False
 
-    # Replace selected projections with LoRA wrappers.
-    for layer_idx, target_name, base_layer in replacements:
-        lora_layer = LoRALinear(
-            base_layer= base_layer,
-            rank = rank,
-            alpha= alpha,
-            dropout= dropout
+    # Inject trainable adapters.
+    for parent, name, base_layer in replacements:
+
+        wrapped_layer = LoRALinear(
+            base_layer=base_layer,
+            rank=rank,
+            alpha=alpha,
+            dropout=dropout,
+            adapter_dtype=adapter_dtype,
         )
 
-        setattr(
-            model.layers[layer_idx].attention,
-            target_name,
-            lora_layer,
-        )
+        setattr(parent, name, wrapped_layer)
 
-        logger.info(
-            "Injected LoRA | Layer={} | Target={} | "
-            "Input={} | Output={} | Rank={}",
-            layer_idx,
-            target_name,
-            base_layer.in_features,
-            base_layer.out_features,
-            rank,
-        )
-
-     # Validate the final trainable parameter set.
     trainable_parameters = [
-        name
+        (name, parameter)
         for name, parameter in model.named_parameters()
         if parameter.requires_grad
     ]
 
     if not trainable_parameters:
-        raise RuntimeError("No trainable LoRA parameters found.")
+        raise RuntimeError("No trainable adapter parameters found.")
 
     if any(
         ".lora_A" not in name and ".lora_B" not in name
-        for name in trainable_parameters
+        for name, _ in trainable_parameters
     ):
         raise RuntimeError(
-            "Unexpected trainable parameters found outside LoRA."
+            "Unexpected trainable parameters outside LoRA."
         )
 
+    for name, parameter in trainable_parameters:
+        if parameter.dtype != adapter_dtype:
+            raise RuntimeError(
+                f"Incorrect adapter dtype: {name} "
+                f"has {parameter.dtype}."
+            )
+
     logger.success(
-        "LoRA injection completed | Layers={} | "
-        "Targets={} | Adapters={}",
-        len(model.layers),
+        "LoRA injection completed | "
+        "Targets={} | Adapters={} | Rank={} | Dtype={}",
         target_modules,
         len(replacements),
+        rank,
+        adapter_dtype,
     )
 
     return model
+
 
 def count_trainable_parameters(model: nn.Module) -> dict[str, Any]:
     """Calculate total and trainable parameter statistics."""
