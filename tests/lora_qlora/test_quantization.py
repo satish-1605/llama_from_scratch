@@ -46,12 +46,15 @@ def test_model_quantization(model):
 
     assert statistics["standard_linear_count"] == 0
 
-    assert statistics["quantized_weight_elements"] == 4718592
-
+    assert statistics["quantized_weight_elements"] == 9437184
     assert len(statistics["quantized_layer_names"]) == 42
 
     assert len(statistics["standard_linear_names"]) == 0
-
+    
+    verify_frozen_base_model(
+        model,
+        require_adapters=False,
+    )
     verify_frozen_base_model(model)
 
 

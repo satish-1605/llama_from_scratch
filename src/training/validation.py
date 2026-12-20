@@ -95,7 +95,7 @@ def evaluate_model(
                         "Validation input and label shapes must match."
                     )
 
-                valid_tokens = labels.ne(-100).sum().item()
+                valid_tokens = labels[:, 1:].ne(-100).sum().item()
 
                 if valid_tokens == 0:
                     continue

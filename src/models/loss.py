@@ -1,55 +1,73 @@
+
+"""Causal language modelling loss utilities."""
+
 import torch
 import torch.nn as nn
 
+
 class CausalLMLoss(nn.Module):
-    """Calculare next token prediction loss using cross entropy"""
+    """Calculate next-token cross-entropy loss with ignored labels."""
 
-    def __init__(self, ignore_index:int = -100):
-        """Initialize cross entropy loss with an optional ignored label"""
+    def __init__(self, ignore_index: int = -100):
+        """Initialize the causal language modelling loss."""
+
         super().__init__()
-        self.loss_fn = nn.CrossEntropyLoss(ignore_index=ignore_index)
+        self.ignore_index = ignore_index
 
-    def forward(self,
-                logits: torch.Tensor,
-                labels: torch.Tensor
-                )-> torch.Tensor:
-        """
-        Calculathe the cross entropy loss from predicted logits and target labels.
+        self.loss_fn = nn.CrossEntropyLoss(
+            ignore_index=ignore_index,
+        )
 
-        Args:
-            logits : Predicted vocab logits with shape [B, T, V]
-            labels : Target labels with shape [B, T]
-
-        Returns:
-            Scaler cross entropy loss.
-
-        Raises:
-            Value error if input dim or shapes are invalid.
-        """
+    def forward(
+        self,
+        logits: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> torch.Tensor:
+        """Calculate shifted next-token prediction loss."""
 
         if logits.ndim != 3:
-            raise ValueError(f"Expected logits with shape [B, T, V], got {tuple(logits.shape)} ")
+            raise ValueError(
+                f"Expected logits [B,T,V], got {tuple(logits.shape)}."
+            )
 
         if labels.ndim != 2:
-                    raise ValueError(f"Expected labels with shape [B, T], got {tuple(labels.shape)} ")
+            raise ValueError(
+                f"Expected labels [B,T], got {tuple(labels.shape)}."
+            )
 
         if logits.shape[:2] != labels.shape:
-              raise ValueError(f"Logits and labels dimensions do not match, {tuple(logits.shape[:2])} vs {tuple(labels.shape)}")
+            raise ValueError(
+                "Logits and labels dimensions do not match."
+            )
 
         if labels.dtype != torch.long:
-            raise ValueError(f"Expected labels dtype torch.long, received {labels.dtype}")
+            raise TypeError("labels must have dtype torch.long.")
 
-        if logits.shape[-1] == 0:
-            raise ValueError("Vocabulary dimension cannot be zero.")
+        if logits.shape[1] < 2:
+            raise ValueError(
+                "Sequence length must be at least 2 for causal loss."
+            )
 
-        batch_size, seq_len , vocab_size = logits.shape
+        shift_logits = logits[:, :-1, :].contiguous()
+        shift_labels = labels[:, 1:].contiguous()
 
-        # Flatten batch and seq dim for CE loss
-        logits = logits.reshape(batch_size * seq_len, vocab_size)
-        labels = labels.reshape(batch_size * seq_len)
+        valid_targets = shift_labels.ne(self.ignore_index).sum()
 
-        return self.loss_fn(logits, labels)
+        if valid_targets.item() == 0:
+            raise ValueError(
+                "No valid next-token targets found after shifting."
+            )
 
-        
+        batch_size, sequence_length, vocab_size = (
+            shift_logits.shape
+        )
 
-        
+        return self.loss_fn(
+            shift_logits.reshape(
+                batch_size * sequence_length,
+                vocab_size,
+            ),
+            shift_labels.reshape(
+                batch_size * sequence_length,
+            ),
+        )

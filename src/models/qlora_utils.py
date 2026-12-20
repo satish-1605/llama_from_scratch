@@ -239,23 +239,50 @@ def get_quantization_statistics(
     return statistics
 
 
+
+
 def verify_frozen_base_model(
     model: nn.Module,
+    require_adapters: bool = False,
 ) -> None:
-    """Ensure all existing base parameters are frozen."""
+    """Verify frozen base weights and optionally LoRA adapters."""
 
-    trainable = [
-        name
-        for name, parameter in model.named_parameters()
-        if parameter.requires_grad
-    ]
+    trainable_adapters = []
+    unexpected_trainable = []
 
-    if trainable:
+    for name, parameter in model.named_parameters():
+
+        if not parameter.requires_grad:
+            continue
+
+        if name.endswith("lora_A") or name.endswith("lora_B"):
+            trainable_adapters.append(name)
+        else:
+            unexpected_trainable.append(name)
+
+    if unexpected_trainable:
         raise RuntimeError(
-            f"Base model has trainable parameters: {trainable}"
+            "Unexpected trainable base-model parameters: "
+            f"{unexpected_trainable}"
         )
 
-    logger.success("All base model parameters are frozen.")
+    if require_adapters and not trainable_adapters:
+        raise RuntimeError(
+            "No trainable LoRA adapter parameters found."
+        )
+
+    if require_adapters and len(trainable_adapters) != 24:
+        raise RuntimeError(
+            f"Expected 24 trainable adapter tensors, "
+            f"found {len(trainable_adapters)}."
+        )
+
+    logger.success(
+        "Base model verification passed | "
+        "Trainable adapters={} | Require adapters={}",
+        len(trainable_adapters),
+        require_adapters,
+    )
 
 
 def save_qlora_adapter(

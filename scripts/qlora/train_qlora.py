@@ -216,13 +216,15 @@ def main() -> None:
     # 3. Inject existing LoRA implementation.
 
     model = inject_lora(
-        model=model,
-        target_modules=("q_proj", "v_proj"),
-        rank=RANK,
-        alpha=ALPHA,
-        dropout=DROPOUT,
-        adapter_dtype=COMPUTE_DTYPE,
+    model=model,
+    target_modules=("q_proj", "v_proj"),
+    rank=RANK,
+    alpha=ALPHA,
+    dropout=DROPOUT,
+    adapter_dtype=COMPUTE_DTYPE,
     )
+
+    verify_frozen_base_model(model, require_adapters=True,)
 
     verify_qlora_model(model)
 
