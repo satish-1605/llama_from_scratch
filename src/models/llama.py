@@ -201,37 +201,28 @@ class Llamma(nn.Module):
     # Forward
     # ------------------------------------------------------
 
-    def forward(
+    
+    def forward_hidden_states(
         self,
         input_ids: torch.Tensor,
         past_key_values: tuple | None = None,
         use_cache: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, tuple]:
         """
-        Execute LLaMA with optional layer-wise KV caching.
+        Return final normalized Transformer hidden states.
 
         Args:
-            input_ids:
-                Token IDs [B, T].
-
-            past_key_values:
-                One (K,V) pair per transformer layer.
-
-            use_cache:
-                Whether to return updated KV caches.
+            input_ids: Token IDs with shape [B, T].
+            past_key_values: Optional layer-wise K/V cache.
+            use_cache: Whether to return updated K/V caches.
 
         Returns:
             Without cache:
-                logits [B,T,V]
+                Hidden states [B, T, hidden_size].
 
             With cache:
-                (logits, present_key_values)
+                (hidden_states, present_key_values).
         """
-
-        # --------------------------------------------------
-        # 1. Input validation
-        # --------------------------------------------------
-
         if not isinstance(input_ids, torch.Tensor):
             raise TypeError("input_ids must be a torch.Tensor.")
 
@@ -271,14 +262,10 @@ class Llamma(nn.Module):
                 "KV Cache currently supports SDPA only."
             )
 
-        # --------------------------------------------------
-        # 2. Validate previous layer caches
-        # --------------------------------------------------
-
+        # Validate previous layer caches.
         past_length = 0
 
         if past_key_values is not None:
-
             if not isinstance(past_key_values, (tuple, list)):
                 raise TypeError(
                     "past_key_values must be a tuple or list."
@@ -291,13 +278,11 @@ class Llamma(nn.Module):
                 )
 
             cache_lengths = []
-
             expected_head_dim = (
                 self.hidden_size // self.config.num_attn_heads
             )
 
             for layer_idx, layer_cache in enumerate(past_key_values):
-
                 if not isinstance(layer_cache, (tuple, list)):
                     raise TypeError(
                         f"Layer {layer_idx} cache must be a K/V pair."
@@ -362,10 +347,6 @@ class Llamma(nn.Module):
 
             past_length = cache_lengths[0]
 
-        # --------------------------------------------------
-        # 3. Validate total context length
-        # --------------------------------------------------
-
         total_length = past_length + seq_len
 
         if total_length > self.max_seq_len:
@@ -374,20 +355,13 @@ class Llamma(nn.Module):
                 f"maximum context length {self.max_seq_len}."
             )
 
-        # --------------------------------------------------
-        # 4. Token embedding
-        # --------------------------------------------------
-
+        # Token embeddings.
         hidden_states = self.token_embedding(input_ids)
 
-        # --------------------------------------------------
-        # 5. Decoder layers
-        # --------------------------------------------------
-
+        # Transformer decoder layers.
         present_key_values = [] if use_cache else None
 
         for layer_idx, layer in enumerate(self.layers):
-
             layer_past = (
                 past_key_values[layer_idx]
                 if past_key_values is not None
@@ -395,44 +369,76 @@ class Llamma(nn.Module):
             )
 
             if use_cache:
-
                 hidden_states, present_key_value = layer(
                     hidden_states,
                     past_key_value=layer_past,
                     use_cache=True,
                 )
-
                 present_key_values.append(present_key_value)
-
             else:
-
                 hidden_states = layer(hidden_states)
 
-        # --------------------------------------------------
-        # 6. Final RMSNorm
-        # --------------------------------------------------
-
+        # Final normalized hidden states.
         hidden_states = self.final_norm(hidden_states)
 
-        # --------------------------------------------------
-        # 7. Language modeling head
-        # --------------------------------------------------
+        logger.debug(
+            "Hidden states generated | Shape={} | Cache={}",
+            tuple(hidden_states.shape),
+            use_cache,
+        )
+
+        if use_cache:
+            return hidden_states, tuple(present_key_values)
+
+        return hidden_states
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: tuple | None = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple]:
+        """
+        Execute the language model and return vocabulary logits.
+
+        The existing generation and training interface is preserved.
+
+        Args:
+            input_ids: Token IDs [B, T].
+            past_key_values: Optional layer-wise K/V cache.
+            use_cache: Whether to return updated K/V caches.
+
+        Returns:
+            Without cache:
+                Logits [B, T, vocab_size].
+
+            With cache:
+                (logits, present_key_values).
+        """
+        outputs = self.forward_hidden_states(
+            input_ids=input_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+        )
+
+        if use_cache:
+            hidden_states, present_key_values = outputs
+        else:
+            hidden_states = outputs
 
         if self.tie_word_emebdding:
-
             logits = self.lm_head(
                 hidden_states,
                 self.token_embedding.weight,
             )
-
         else:
-
             logits = self.lm_head(hidden_states)
 
         if use_cache:
-            return logits, tuple(present_key_values)
+            return logits, present_key_values
 
         return logits
+
 
     # ------------------------------------------------------
     # Parameter counting
