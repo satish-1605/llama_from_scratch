@@ -12,4 +12,5 @@ loguru
 pytest
 triton
 bitsandbytes==0.49.0
+huggingface_hub
 #triton-windows<3.9
