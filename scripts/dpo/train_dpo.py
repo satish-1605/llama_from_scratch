@@ -25,6 +25,26 @@ from src.dpo.trainer import (
 
 TOKENIZER_NAME = "TinyLlama/TinyLlama-1.1B-Chat-v1.0"
 
+def setup_logging(log_dir: str | Path) -> None:
+    """Configure console and persistent file logging for DPO training."""
+
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    log_file = log_dir / (
+        "dpo_training_{time:YYYY-MM-DD_HH-mm-ss}.log"
+    )
+
+    logger.add(
+        log_file,
+        rotation="100 MB",
+        retention="14 days",
+        level="DEBUG",
+        enqueue=True,
+        encoding="utf-8",
+    )
+
+    logger.info("DPO file logging initialized | Directory={}", log_dir)
 
 def set_seed(seed: int) -> None:
     """Set random seeds for reproducible training."""
@@ -40,15 +60,9 @@ def set_seed(seed: int) -> None:
 def main() -> None:
     """Initialize and execute DPO training."""
 
-    config = DPOConfig(
-            device="cpu",
-            use_bf16=False,
+    config = DPOConfig()
+    setup_logging(config.log_dir)
 
-            max_steps=20,
-            warmup_steps=2,
-            logging_steps=1,
-            save_steps=10,
-        )
     set_seed(config.seed)
 
     logger.info("Starting DPO training.")
@@ -151,7 +165,7 @@ def main() -> None:
     history = trainer.train()
 
     logger.success(
-        "DPO smoke experiment completed | "
+        "DPO Training experiment completed | "
         "Optimizer Steps={} | Final Loss={:.6f}",
         len(history),
         history[-1]["loss"],
